@@ -347,13 +347,23 @@ type Transaction struct {
 	Time      time.Time
 }
 
+type mouseSelMode int
+
+const (
+	mouseSelChar mouseSelMode = iota
+	mouseSelWord
+	mouseSelLine
+)
+
 // 💡 3. 순수하게 텍스트(lines)와 좌표(cursor)만 가지는 완벽히 분리된 Buffer
 type Buffer struct {
-	lines       [][]byte
-	vCache      map[int][]VisualLine // 💡 핵심: 줄바꿈 상태를 기억하는 캐시 맵 (메모리 최적화)
-	cursor      Loc
-	selection   Range
-	isSelecting bool
+	lines          [][]byte
+	vCache         map[int][]VisualLine // 💡 핵심: 줄바꿈 상태를 기억하는 캐시 맵 (메모리 최적화)
+	cursor         Loc
+	selection      Range
+	isSelecting    bool
+	mouseSelKind   mouseSelMode
+	mouseAnchorSel Range
 
 	vOffsetL   int // 🟢 [변경] 현재 화면 상단의 물리 줄 번호 (0부터 시작)
 	vOffsetSub int // 🟢 [변경] 현재 화면 상단의 물리 줄 내에서의 래핑 번호 (0부터 시작)
@@ -467,9 +477,11 @@ type Editor struct {
 	promptType    string
 	alertMessage  string
 
-	tabBounds []TabBound
-	tabHeight int
-	paletteX  int
+	tabBounds   []TabBound
+	tabHeight   int
+	cursorStyle tcell.CursorStyle
+	cursorColor tcell.Color
+	paletteX    int
 	paletteY  int
 	paletteW  int
 	paletteH  int
@@ -1783,14 +1795,12 @@ func (b *Buffer) indentOrDedent(cfg Config, dedent bool) {
 		}
 	} else {
 		s, e := b.getSelectionRange()
-		if !hasSel {
-			s = b.cursor
-			e = b.cursor
-		}
+		selReversed := locBefore(b.selection.End, b.selection.Start)
+		startL, endL := b.selectedLineBounds()
 		oldCursor := b.cursor
 
 		if dedent {
-			for r := s.L; r <= e.L; r++ {
+			for r := startL; r <= endL; r++ {
 				line := b.lines[r]
 				if len(line) > 0 {
 					removeCount := 0
@@ -1850,14 +1860,12 @@ func (b *Buffer) indentOrDedent(cfg Config, dedent bool) {
 			indentLen := len(indentStr)
 
 			// 선택 영역이 있으면 한 줄이든 여러 줄이든 항상 그 줄(들) 전체를
-			// 들여쓰기한다 (Shift+Tab의 내어쓰기 루프와 대칭 — 아래 dedent
-			// 브랜치는 s.L != e.L 여부를 따지지 않고 항상 줄 단위로 동작한다).
-			// 예전에는 한 줄 안의 선택만 있으면 선택 텍스트를 지우고 탭 문자로
-			// 바꿔치기했는데, 그러면 사용자가 줄 하나만 선택했을 때와 여러 줄을
-			// 선택했을 때 Tab이 서로 다르게 동작해 혼란스러웠다.
-			for r := e.L; r >= s.L; r-- {
+			// 들여쓰기한다 (Shift+Tab의 내어쓰기 루프와 대칭).
+			// 다음 줄 0열(e.C == 0)에서 끝나는 블록 선택은 selectedLineBounds()로
+			// 미선택 줄을 제외하고, 줄 시작(s.C == 0)은 새 들여쓰기까지 포함되도록 0을 유지한다.
+			for r := endL; r >= startL; r-- {
 				b.InsertTextWithRecord(Loc{L: r, C: 0, TargetX: -1}, indentStr)
-				if r == oldCursor.L {
+				if r == oldCursor.L && !(r == s.L && oldCursor.C == 0) {
 					oldCursor.C += indentLen
 				}
 				// 💡 보조 커서도 같은 줄이면 함께 밀어야 한다 (위 dedent와 동일한 이유)
@@ -1866,7 +1874,7 @@ func (b *Buffer) indentOrDedent(cfg Config, dedent bool) {
 						b.extraCursors[i].C += indentLen
 					}
 				}
-				if r == s.L {
+				if r == s.L && s.C > 0 {
 					s.C += indentLen
 				}
 				if r == e.L {
@@ -1878,8 +1886,15 @@ func (b *Buffer) indentOrDedent(cfg Config, dedent bool) {
 		b.cursor = b.alignToRuneBoundary(oldCursor)
 		b.cleanExtraCursors() // 위에서 extraCursors를 직접 건드렸으므로 정리 필수
 		if hasSel {
-			b.selection.Start = b.alignToRuneBoundary(s)
-			b.selection.End = b.alignToRuneBoundary(e)
+			s = b.alignToRuneBoundary(s)
+			e = b.alignToRuneBoundary(e)
+			if selReversed {
+				b.selection.Start = e
+				b.selection.End = s
+			} else {
+				b.selection.Start = s
+				b.selection.End = e
+			}
 		}
 	}
 	b.EndTransaction()
@@ -2199,9 +2214,87 @@ func (b *Buffer) getSelectionRange() (Loc, Loc) {
 	}
 	return s, e
 }
+func locBefore(a, b Loc) bool {
+	return a.L < b.L || (a.L == b.L && a.C < b.C)
+}
+
 func (b *Buffer) HasSelection() bool {
 	s, e := b.selection.Start, b.selection.End
 	return s.L != e.L || s.C != e.C
+}
+
+// hasAnySelection reports whether the primary cursor or any extra cursor
+// currently holds a non-empty selection.
+func (b *Buffer) hasAnySelection() bool {
+	if b.HasSelection() {
+		return true
+	}
+	if len(b.extraSelAnchors) == len(b.extraCursors) {
+		for i, ec := range b.extraCursors {
+			if !sameCaret(b.extraSelAnchors[i], ec) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// collapseSelectionToEdge collapses every live selection (primary + each extra
+// cursor's own selection) to its start edge (toEnd == false) or end edge
+// (toEnd == true), clears selection state, and deduplicates overlapping carets.
+func (b *Buffer) collapseSelectionToEdge(toEnd bool) (collapsed bool, extraChanged bool) {
+	if !b.hasAnySelection() {
+		b.clearSelection()
+		return false, false
+	}
+	if b.HasSelection() {
+		s, e := b.getSelectionRange()
+		if toEnd {
+			b.cursor = b.clampLoc(e)
+		} else {
+			b.cursor = b.clampLoc(s)
+		}
+		b.cursor.TargetX = -1
+	}
+	prevExtras := len(b.extraCursors)
+	if len(b.extraSelAnchors) == len(b.extraCursors) {
+		for i, ec := range b.extraCursors {
+			anchor := b.extraSelAnchors[i]
+			if sameCaret(anchor, ec) {
+				continue
+			}
+			es, ee := normalizeRange(anchor, ec)
+			if toEnd {
+				b.extraCursors[i] = b.clampLoc(ee)
+			} else {
+				b.extraCursors[i] = b.clampLoc(es)
+			}
+			b.extraCursors[i].TargetX = -1
+		}
+	}
+	b.clearSelection()
+	if len(b.extraCursors) > 0 {
+		b.cleanExtraCursors()
+	}
+	return true, len(b.extraCursors) != prevExtras
+}
+
+// selectedLineBounds returns the inclusive [startL, endL] physical line range
+// covered by the primary selection. When a multi-line selection ends at column 0
+// of a line (e.g. Home -> Shift+Down or triple-click), that trailing line has
+// zero selected characters and is excluded (endL = e.L - 1).
+func (b *Buffer) selectedLineBounds() (int, int) {
+	if !b.HasSelection() {
+		return b.cursor.L, b.cursor.L
+	}
+	s, e := b.getSelectionRange()
+	s = b.clampLoc(s)
+	e = b.clampLoc(e)
+	endL := e.L
+	if e.L > s.L && e.C == 0 {
+		endL = e.L - 1
+	}
+	return s.L, endL
 }
 func (b *Buffer) isLocInSelection(loc Loc) bool {
 	if !b.HasSelection() {
@@ -2226,6 +2319,7 @@ func (b *Buffer) clearSelection() {
 	b.extraSelAnchors = nil
 }
 func (b *Buffer) selectAll() {
+	b.clearExtraCursors()
 	b.isSelecting = true
 	b.selection.Start = Loc{L: 0, C: 0, TargetX: -1}
 	b.selection.End = Loc{L: len(b.lines) - 1, C: len(b.lines[len(b.lines)-1]), TargetX: -1}
@@ -2329,12 +2423,15 @@ func (b *Buffer) cursorRankMap() map[Loc]int {
 	return rank
 }
 func isWordChar(r rune) bool { return unicode.IsLetter(r) || unicode.IsDigit(r) || r == '_' }
-func (b *Buffer) selectWordAtCursor() {
-	line := b.lines[b.cursor.L]
+
+func (b *Buffer) wordRangeAt(loc Loc) (Loc, Loc) {
+	loc = b.clampLoc(loc)
+	line := b.lines[loc.L]
 	if len(line) == 0 {
-		return
+		zero := Loc{L: loc.L, C: 0, TargetX: -1}
+		return zero, zero
 	}
-	c := b.cursor.C
+	c := loc.C
 	if c >= len(line) {
 		c = len(line)
 		_, size := utf8.DecodeLastRune(line)
@@ -2374,16 +2471,275 @@ func (b *Buffer) selectWordAtCursor() {
 		}
 		right += csize
 	}
-	b.isSelecting = true
-	b.selection.Start = Loc{L: b.cursor.L, C: left, TargetX: -1}
-	b.selection.End = Loc{L: b.cursor.L, C: right, TargetX: -1}
-	b.cursor = b.selection.End
+	return Loc{L: loc.L, C: left, TargetX: -1}, Loc{L: loc.L, C: right, TargetX: -1}
 }
-func (b *Buffer) selectLineAtCursor() {
+
+func (b *Buffer) lineRangeAt(lineIdx int) (Loc, Loc) {
+	if len(b.lines) == 0 {
+		return Loc{L: 0, C: 0, TargetX: -1}, Loc{L: 0, C: 0, TargetX: -1}
+	}
+	if lineIdx < 0 {
+		lineIdx = 0
+	}
+	if lineIdx >= len(b.lines) {
+		lineIdx = len(b.lines) - 1
+	}
+	start := Loc{L: lineIdx, C: 0, TargetX: -1}
+	if lineIdx+1 < len(b.lines) {
+		return start, Loc{L: lineIdx + 1, C: 0, TargetX: -1}
+	}
+	return start, Loc{L: lineIdx, C: len(b.lines[lineIdx]), TargetX: -1}
+}
+
+func (b *Buffer) selectWordAtCursor() {
+	ws, we := b.wordRangeAt(b.cursor)
+	if sameCaret(ws, we) {
+		return
+	}
 	b.isSelecting = true
-	b.selection.Start = Loc{L: b.cursor.L, C: 0, TargetX: -1}
-	b.selection.End = Loc{L: b.cursor.L, C: len(b.lines[b.cursor.L]), TargetX: -1}
-	b.cursor = b.selection.End
+	b.selection.Start = ws
+	b.selection.End = we
+	b.cursor = we
+}
+
+func (b *Buffer) selectLineAtCursor() {
+	ls, le := b.lineRangeAt(b.cursor.L)
+	b.isSelecting = true
+	b.selection.Start = ls
+	b.selection.End = le
+	b.cursor = le
+}
+
+func (b *Buffer) handleMousePress(loc Loc, clickCount int, isShift bool) {
+	loc = b.clampLoc(loc)
+	loc.TargetX = -1
+	if clickCount == 1 {
+		b.mouseSelKind = mouseSelChar
+		if isShift {
+			if !b.HasSelection() {
+				anchor := b.clampLoc(b.cursor)
+				anchor.TargetX = -1
+				b.selection.Start = anchor
+			}
+			b.isSelecting = true
+			b.selection.End = loc
+			b.cursor = loc
+		} else {
+			b.isSelecting = true
+			b.selection.Start = loc
+			b.selection.End = loc
+			b.cursor = loc
+		}
+	} else if clickCount == 2 {
+		b.mouseSelKind = mouseSelWord
+		ws, we := b.wordRangeAt(loc)
+		b.mouseAnchorSel = Range{Start: ws, End: we}
+		b.isSelecting = true
+		b.selection.Start = ws
+		b.selection.End = we
+		b.cursor = we
+	} else if clickCount >= 3 {
+		b.mouseSelKind = mouseSelLine
+		ls, le := b.lineRangeAt(loc.L)
+		b.mouseAnchorSel = Range{Start: ls, End: le}
+		b.isSelecting = true
+		b.selection.Start = ls
+		b.selection.End = le
+		b.cursor = le
+	}
+}
+
+func (b *Buffer) handleMouseDrag(loc Loc) {
+	loc = b.clampLoc(loc)
+	loc.TargetX = -1
+	switch b.mouseSelKind {
+	case mouseSelWord:
+		ws, we := b.wordRangeAt(loc)
+		a := b.mouseAnchorSel
+		if locBefore(ws, a.Start) {
+			b.selection.Start = a.End
+			b.selection.End = ws
+			b.cursor = ws
+		} else {
+			end := we
+			if locBefore(end, a.End) {
+				end = a.End
+			}
+			b.selection.Start = a.Start
+			b.selection.End = end
+			b.cursor = end
+		}
+	case mouseSelLine:
+		ls, le := b.lineRangeAt(loc.L)
+		a := b.mouseAnchorSel
+		if loc.L < a.Start.L {
+			b.selection.Start = a.End
+			b.selection.End = ls
+			b.cursor = ls
+		} else {
+			b.selection.Start = a.Start
+			b.selection.End = le
+			b.cursor = le
+		}
+	default:
+		b.selection.End = loc
+		b.cursor = loc
+	}
+}
+
+func (b *Buffer) handleMouseRelease() {
+	b.mouseSelKind = mouseSelChar
+	if b.isSelecting {
+		b.isSelecting = false
+		if sameCaret(b.selection.Start, b.selection.End) {
+			b.clearSelection()
+		}
+	}
+}
+
+// handleNavKey handles the 8 cursor-navigation keys with micro/KWrite-style
+// selection collapse (non-Shift) and extension (Shift, including resuming after
+// mouse-drag selections where isSelecting became false on button release).
+func (b *Buffer) handleNavKey(key tcell.Key, isShift, isCtrl bool, cfg Config, pageStep int) (handled bool, needsFullRefresh bool) {
+	switch key {
+	case tcell.KeyLeft, tcell.KeyRight, tcell.KeyUp, tcell.KeyDown,
+		tcell.KeyPgUp, tcell.KeyPgDn, tcell.KeyHome, tcell.KeyEnd:
+	default:
+		return false, false
+	}
+
+	if isShift {
+		if !b.isSelecting {
+			b.isSelecting = true
+			if !b.HasSelection() {
+				b.selection.Start = b.cursor
+			}
+			if len(b.extraCursors) > 0 && len(b.extraSelAnchors) != len(b.extraCursors) {
+				b.extraSelAnchors = append([]Loc(nil), b.extraCursors...)
+			}
+		}
+	} else {
+		switch key {
+		case tcell.KeyLeft:
+			collapsed, extraChanged := b.collapseSelectionToEdge(false)
+			if extraChanged {
+				needsFullRefresh = true
+			}
+			if collapsed && !isCtrl {
+				return true, needsFullRefresh
+			}
+		case tcell.KeyRight:
+			collapsed, extraChanged := b.collapseSelectionToEdge(true)
+			if extraChanged {
+				needsFullRefresh = true
+			}
+			if collapsed && !isCtrl {
+				return true, needsFullRefresh
+			}
+		case tcell.KeyUp, tcell.KeyPgUp, tcell.KeyHome:
+			if _, extraChanged := b.collapseSelectionToEdge(false); extraChanged {
+				needsFullRefresh = true
+			}
+		case tcell.KeyDown, tcell.KeyPgDn, tcell.KeyEnd:
+			if _, extraChanged := b.collapseSelectionToEdge(true); extraChanged {
+				needsFullRefresh = true
+			}
+		}
+	}
+
+	switch key {
+	case tcell.KeyLeft:
+		b.runMultiCursorMove(func() {
+			if isCtrl {
+				b.moveWordLeft()
+			} else {
+				if b.cursor.C > 0 {
+					_, size := utf8.DecodeLastRune(b.lines[b.cursor.L][:b.cursor.C])
+					b.cursor.C -= size
+				} else if b.cursor.L > 0 {
+					b.cursor.L--
+					b.cursor.C = len(b.lines[b.cursor.L])
+				}
+			}
+		})
+	case tcell.KeyRight:
+		b.runMultiCursorMove(func() {
+			if isCtrl {
+				b.moveWordRight()
+			} else {
+				if b.cursor.C < len(b.lines[b.cursor.L]) {
+					_, size := utf8.DecodeRune(b.lines[b.cursor.L][b.cursor.C:])
+					b.cursor.C += size
+				} else if b.cursor.L < len(b.lines)-1 {
+					b.cursor.L++
+					b.cursor.C = 0
+				}
+			}
+		})
+	case tcell.KeyUp:
+		b.runMultiCursorMove(func() {
+			if isCtrl {
+				b.moveParagraphUp()
+			} else {
+				b.moveCursorVisualLine(-1, cfg, &b.cursor.TargetX)
+			}
+		})
+	case tcell.KeyDown:
+		b.runMultiCursorMove(func() {
+			if isCtrl {
+				b.moveParagraphDown()
+			} else {
+				b.moveCursorVisualLine(1, cfg, &b.cursor.TargetX)
+			}
+		})
+	case tcell.KeyPgUp:
+		b.runMultiCursorMove(func() {
+			b.moveCursorVisualLine(-pageStep, cfg, &b.cursor.TargetX)
+		})
+	case tcell.KeyPgDn:
+		b.runMultiCursorMove(func() {
+			b.moveCursorVisualLine(pageStep, cfg, &b.cursor.TargetX)
+		})
+	case tcell.KeyHome:
+		if isCtrl {
+			b.cursor = Loc{L: 0, C: 0, TargetX: -1}
+			if len(b.extraCursors) > 0 {
+				b.clearExtraCursors() // ponytail: Ctrl+Home collapses multi-cursor
+				needsFullRefresh = true
+			}
+		} else {
+			b.runMultiCursorMove(func() {
+				cursorSub := b.getCursorSub(cfg)
+				currentVL := b.vCache[b.cursor.L][cursorSub]
+				b.cursor.C = currentVL.startCX
+			})
+		}
+	case tcell.KeyEnd:
+		if isCtrl {
+			lastLineIdx := len(b.lines) - 1
+			if lastLineIdx < 0 {
+				lastLineIdx = 0
+			}
+			b.cursor = Loc{L: lastLineIdx, C: len(b.lines[lastLineIdx]), TargetX: -1}
+			b.stickToWrapEnd = true
+			if len(b.extraCursors) > 0 {
+				b.clearExtraCursors() // ponytail: Ctrl+End collapses multi-cursor
+				needsFullRefresh = true
+			}
+		} else {
+			b.runMultiCursorMove(func() {
+				cursorSub := b.getCursorSub(cfg)
+				currentVL := b.vCache[b.cursor.L][cursorSub]
+				b.cursor.C = currentVL.endCX
+			})
+			b.stickToWrapEnd = true
+		}
+	}
+
+	if isShift && b.isSelecting {
+		b.selection.End = b.cursor
+	}
+	return true, needsFullRefresh
 }
 
 // ponytail: multi-cursor helpers
@@ -2966,33 +3322,108 @@ func (b *Buffer) addCursorBelow(cfg Config) {
 	b.cleanExtraCursors()
 }
 
-// 💡 현재 줄과 윗줄을 통째로 맞바꾼다. 두 줄을 한 번에 지우고 순서를 뒤집어
-// 다시 넣기 때문에 undo 한 스텝으로 되돌아간다.
+// 💡 현재 줄(또는 선택된 다중 줄 블록 전체)과 윗줄을 통째로 맞바꾼다.
+// 한 트랜잭션으로 처리해 undo 한 스텝으로 되돌아가며 선택 영역도 함께 추적한다.
 func (b *Buffer) moveLineUp() {
-	if b.cursor.L <= 0 {
+	startL, endL := b.selectedLineBounds()
+	if startL <= 0 {
 		return
 	}
-	oldL, oldC := b.cursor.L, b.cursor.C // 💡 안전하게 원본 위치 캡처
+	hasSel := b.HasSelection()
+	oldStart, oldEnd := b.selection.Start, b.selection.End
+	oldSelecting := b.isSelecting
+	oldCursor := b.cursor
+
+	var sb strings.Builder
+	for r := startL; r <= endL; r++ {
+		if r > startL {
+			sb.WriteByte('\n')
+		}
+		sb.Write(b.lines[r])
+	}
+	blockStr := sb.String()
+	prevStr := string(b.lines[startL-1])
+
 	b.BeginTransaction()
-	currStr := string(b.lines[oldL])
-	prevStr := string(b.lines[oldL-1])
-	b.DeleteTextWithRecord(Loc{L: oldL - 1, C: 0, TargetX: -1}, Loc{L: oldL, C: len(b.lines[oldL]), TargetX: -1})
-	b.InsertTextWithRecord(Loc{L: oldL - 1, C: 0, TargetX: -1}, currStr+"\n"+prevStr)
-	b.cursor = b.clampLoc(Loc{L: oldL - 1, C: oldC, TargetX: -1}) // 💡 절대 에러 방지
+	b.DeleteTextWithRecord(Loc{L: startL - 1, C: 0, TargetX: -1}, Loc{L: endL, C: len(b.lines[endL]), TargetX: -1})
+	b.InsertTextWithRecord(Loc{L: startL - 1, C: 0, TargetX: -1}, blockStr+"\n"+prevStr)
+	oldCursor.L--
+	oldCursor.TargetX = -1
+	b.cursor = b.clampLoc(oldCursor)
+	if hasSel {
+		oldStart.L--
+		oldStart.TargetX = -1
+		oldEnd.L--
+		oldEnd.TargetX = -1
+		b.selection.Start = b.clampLoc(oldStart)
+		b.selection.End = b.clampLoc(oldEnd)
+		b.isSelecting = oldSelecting
+	}
+	for i := range b.extraCursors {
+		ec := b.extraCursors[i]
+		if ec.L >= startL && ec.L <= endL {
+			ec.L--
+		} else if ec.L == startL-1 {
+			ec.L = endL
+		}
+		b.extraCursors[i] = b.clampLoc(ec)
+	}
+	if len(b.extraCursors) > 0 {
+		b.cleanExtraCursors()
+	}
 	b.EndTransaction()
 }
 
 func (b *Buffer) moveLineDown() {
-	if b.cursor.L >= len(b.lines)-1 {
+	startL, endL := b.selectedLineBounds()
+	if endL >= len(b.lines)-1 {
 		return
 	}
-	oldL, oldC := b.cursor.L, b.cursor.C // 💡 안전하게 원본 위치 캡처
+	hasSel := b.HasSelection()
+	oldStart, oldEnd := b.selection.Start, b.selection.End
+	oldSelecting := b.isSelecting
+	oldCursor := b.cursor
+
+	var sb strings.Builder
+	for r := startL; r <= endL; r++ {
+		if r > startL {
+			sb.WriteByte('\n')
+		}
+		sb.Write(b.lines[r])
+	}
+	blockStr := sb.String()
+	nextStr := string(b.lines[endL+1])
+
 	b.BeginTransaction()
-	currStr := string(b.lines[oldL])
-	nextStr := string(b.lines[oldL+1])
-	b.DeleteTextWithRecord(Loc{L: oldL, C: 0, TargetX: -1}, Loc{L: oldL + 1, C: len(b.lines[oldL+1]), TargetX: -1})
-	b.InsertTextWithRecord(Loc{L: oldL, C: 0, TargetX: -1}, nextStr+"\n"+currStr)
-	b.cursor = b.clampLoc(Loc{L: oldL + 1, C: oldC, TargetX: -1}) // 💡 절대 에러 방지
+	b.DeleteTextWithRecord(Loc{L: startL, C: 0, TargetX: -1}, Loc{L: endL + 1, C: len(b.lines[endL+1]), TargetX: -1})
+	b.InsertTextWithRecord(Loc{L: startL, C: 0, TargetX: -1}, nextStr+"\n"+blockStr)
+
+	shiftDown := func(loc Loc) Loc {
+		if loc.L == endL+1 && loc.C == 0 && endL+1 == len(b.lines)-1 {
+			return Loc{L: len(b.lines) - 1, C: len(b.lines[len(b.lines)-1]), TargetX: -1}
+		}
+		loc.L++
+		loc.TargetX = -1
+		return b.clampLoc(loc)
+	}
+	b.cursor = shiftDown(oldCursor)
+	if hasSel {
+		b.selection.Start = shiftDown(oldStart)
+		b.selection.End = shiftDown(oldEnd)
+		b.isSelecting = oldSelecting
+	}
+	for i := range b.extraCursors {
+		ec := b.extraCursors[i]
+		if ec.L >= startL && ec.L <= endL {
+			ec.L++
+		} else if ec.L == endL+1 {
+			ec.L = startL
+		}
+		b.extraCursors[i] = b.clampLoc(ec)
+	}
+	if len(b.extraCursors) > 0 {
+		b.cleanExtraCursors()
+	}
 	b.EndTransaction()
 }
 
@@ -3308,6 +3739,7 @@ func (b *Buffer) screenToMemoryPosV(mx, my, tabHeight int, cfg Config) Loc {
 
 	currL := b.vOffsetL
 	currSub := b.vOffsetSub
+	pastEOF := false
 
 	for i := 0; i < relativeY; i++ {
 		b.ensureVCache(currL, cfg)
@@ -3317,11 +3749,16 @@ func (b *Buffer) screenToMemoryPosV(mx, my, tabHeight int, cfg Config) Loc {
 			currL++
 		}
 		if currL >= len(b.lines) {
+			pastEOF = true
 			currL = len(b.lines) - 1
 			b.ensureVCache(currL, cfg)
 			currSub = len(b.vCache[currL]) - 1
 			break
 		}
+	}
+
+	if pastEOF {
+		return Loc{L: currL, C: len(b.lines[currL]), TargetX: -1}
 	}
 
 	if currL >= len(b.lines) {
@@ -3628,6 +4065,10 @@ func (e *Editor) draw(s tcell.Screen) {
 	selStart = b.clampLoc(selStart) // 🟢 선택 영역 좌표 보정
 	selEnd = b.clampLoc(selEnd)     // 🟢 선택 영역 좌표 보정
 	hasSel := b.HasSelection()
+	hasAnySel := b.hasAnySelection()
+	useBarCursor := hasSel
+	barCursorColor := tcell.ColorYellow
+	primaryHead := b.clampLoc(b.cursor)
 	// ponytail: each extra cursor can carry its own independent
 	// selection (extraSelAnchors, index-aligned with extraCursors).
 	// Only trusted when the counts match -- see the field's doc comment.
@@ -3702,7 +4143,7 @@ func (e *Editor) draw(s tcell.Screen) {
 		}
 
 		lineStyle := defaultStyle
-		if e.cfg.HighlightLine && lineIdx == b.cursor.L && !b.isSelecting {
+		if e.cfg.HighlightLine && lineIdx == b.cursor.L && !hasAnySel {
 			lineStyle = highlightStyle
 		}
 		for x := lineNumWidth; x < w; x++ {
@@ -3729,48 +4170,33 @@ func (e *Editor) draw(s tcell.Screen) {
 		// extra caret further right, so a long minified line was fully decoded and
 		// styled every frame.
 		lineExtraCols = lineExtraCols[:0]
-		maxExtraC := -1
-		for _, ec := range b.extraCursors {
-			if ec.L == lineIdx {
-				lineExtraCols = append(lineExtraCols, ec.C)
-				if ec.C > maxExtraC {
-					maxExtraC = ec.C
-				}
-			}
-		}
 		lineExtraSels = lineExtraSels[:0]
-		if hasExtraSel {
-			for k, ec := range b.extraCursors {
-				anchor := b.extraSelAnchors[k]
-				if sameCaret(anchor, ec) { // TargetX-only difference is not a selection
-					continue
-				}
-				es, ee := normalizeRange(anchor, ec)
+		for k, ec := range b.extraCursors {
+			if hasExtraSel && !sameCaret(b.extraSelAnchors[k], ec) {
+				anchor := b.clampLoc(b.extraSelAnchors[k])
+				head := b.clampLoc(ec)
+				es, ee := normalizeRange(anchor, head)
 				if lineIdx >= es.L && lineIdx <= ee.L {
 					lineExtraSels = append(lineExtraSels, [2]Loc{es, ee})
 				}
+				continue
+			}
+			if ec.L == lineIdx {
+				lineExtraCols = append(lineExtraCols, ec.C)
 			}
 		}
 
 		currentX := 0
-		if len(lineData) == 0 && lineIdx == b.cursor.L {
+		if len(lineData) == 0 && lineIdx == primaryHead.L {
 			cursorVX = lineNumWidth - b.hOffset
 			cursorVY = currentRenderY
-		}
-		// ponytail: render extra cursors on empty lines (an empty line can hold at
-		// most one, since cleanExtraCursors dedupes by position)
-		if len(lineData) == 0 && maxExtraC >= 0 {
-			ex := lineNumWidth - b.hOffset
-			if ex >= lineNumWidth && ex < w {
-				setCell(ex, currentRenderY, ' ', nil, tcell.StyleDefault.Reverse(true))
-			}
 		}
 
 		for i := vl.startCX; i < vl.endCX; {
 			r, size := utf8.DecodeRune(lineData[i:])
 			rw := fastRuneWidth(r, e.cfg.TabSize)
 
-			if lineIdx == b.cursor.L && i == b.cursor.C {
+			if lineIdx == primaryHead.L && i == primaryHead.C {
 				if !(b.stickToWrapEnd && i == vl.startCX && currSub > 0) { // 🟢 vIdx 불필요
 					cursorVX = lineNumWidth + currentX - b.hOffset
 					cursorVY = currentRenderY
@@ -3834,34 +4260,30 @@ func (e *Editor) draw(s tcell.Screen) {
 			// 어차피 아무것도 그리지 않는다. 보조 커서까지 기다리게 하면 화면에 보이지도
 			// 않는 수만 글자를 매 프레임 디코딩/스타일링하게 된다.
 			// (wrap on/off × hOffset × 커서 위치 168개 조합에서 렌더 결과 동일함을 확인)
-			if currentX-b.hOffset >= textMaxWidth && (lineIdx != b.cursor.L || i > b.cursor.C) {
+			if currentX-b.hOffset >= textMaxWidth && (lineIdx != primaryHead.L || i > primaryHead.C) {
 				break
 			}
 		}
 
-		// The newline cell at end-of-line. Uses the same cellInSelRange rules as the
-		// in-line cells above (it used to duplicate them inline, which both invited
-		// drift and ignored extra selections -- so a multi-line extra selection
-		// rendered without its trailing newline highlighted, inconsistent with the
-		// primary selection on the very same screen).
-		if !vl.isWrapped || vl.endCX == len(lineData) {
-			eol := len(lineData)
-			selected := hasSel && cellInSelRange(lineIdx, eol, selStart, selEnd)
-			if !selected {
+		// The newline cell at end-of-line (and empty lines, where eol == 0).
+		eol := len(lineData)
+		if !vl.isWrapped || vl.endCX == eol {
+			selectedEol := hasSel && cellInSelRange(lineIdx, eol, selStart, selEnd)
+			if !selectedEol {
 				for _, sel := range lineExtraSels {
 					if cellInSelRange(lineIdx, eol, sel[0], sel[1]) {
-						selected = true
+						selectedEol = true
 						break
 					}
 				}
 			}
-			if selected && currentX >= b.hOffset && currentX < b.hOffset+textMaxWidth {
+			if selectedEol && currentX >= b.hOffset && currentX < b.hOffset+textMaxWidth {
 				setCell(lineNumWidth+currentX-b.hOffset, currentRenderY, ' ', nil, selectedStyle)
 			}
 		}
 
-		if lineIdx == b.cursor.L && b.cursor.C == vl.endCX {
-			if b.cursor.C == len(lineData) || currSub+1 >= len(vcls) || b.stickToWrapEnd { // 🟢 vIdx 불필요
+		if lineIdx == primaryHead.L && primaryHead.C == vl.endCX {
+			if primaryHead.C == eol || currSub+1 >= len(vcls) || b.stickToWrapEnd { // 🟢 vIdx 불필요
 				cursorVX = lineNumWidth + currentX - b.hOffset
 				cursorVY = currentRenderY
 			}
@@ -3975,6 +4397,7 @@ func (e *Editor) draw(s tcell.Screen) {
 		}
 		cursorVX = runewidth.StringWidth(promptMsg)
 		cursorVY = h - 1
+		useBarCursor = false
 
 	} else if b.searchMode || b.gotoMode {
 		closeBtn := " [X] "
@@ -4114,11 +4537,13 @@ func (e *Editor) draw(s tcell.Screen) {
 				limitX = inputBoxEnd - 1
 			}
 
+			hasInputSel := b.isInputSelect && selStart != selEnd
+
 			strW := 0
 			for i, r := range *targetStr {
 				rw := runewidth.RuneWidth(r)
 				style := statusStyle
-				if b.isInputSelect && i >= selStart && i < selEnd {
+				if hasInputSel && i >= selStart && i < selEnd {
 					style = selectedStyle
 				}
 
@@ -4144,8 +4569,13 @@ func (e *Editor) draw(s tcell.Screen) {
 			if cursorVX >= inputBoxEnd {
 				cursorVX = inputBoxEnd - 1
 			}
+			useBarCursor = hasInputSel
+			if hasInputSel {
+				barCursorColor = tcell.ColorBlack
+			}
 		} else {
 			cursorVX = -1
+			useBarCursor = false
 		}
 
 		for _, r := range suffix {
@@ -4444,6 +4874,7 @@ func (e *Editor) draw(s tcell.Screen) {
 		}
 		if centered {
 			cursorVX = -1
+			useBarCursor = false
 		}
 	}
 
@@ -4485,16 +4916,33 @@ func (e *Editor) draw(s tcell.Screen) {
 	b.dirtyStartL = -1
 
 	if e.confirmDialog != nil {
+		e.cursorStyle = tcell.CursorStyleDefault
+		e.cursorColor = tcell.ColorReset
+		s.SetCursorStyle(e.cursorStyle, e.cursorColor)
 		s.HideCursor()
 	} else if e.filePicker != nil {
+		e.cursorStyle = tcell.CursorStyleDefault
+		e.cursorColor = tcell.ColorReset
+		s.SetCursorStyle(e.cursorStyle, e.cursorColor)
 		if e.filePicker.cursorX >= 0 && e.filePicker.cursorX < w && e.filePicker.cursorY >= 0 && e.filePicker.cursorY < h {
 			s.ShowCursor(e.filePicker.cursorX, e.filePicker.cursorY)
 		} else {
 			s.HideCursor()
 		}
 	} else if cursorVX >= lineNumWidth && cursorVX < w && cursorVY >= 0 && cursorVY < h {
+		if useBarCursor {
+			e.cursorStyle = tcell.CursorStyleSteadyBar
+			e.cursorColor = barCursorColor
+		} else {
+			e.cursorStyle = tcell.CursorStyleDefault
+			e.cursorColor = tcell.ColorReset
+		}
+		s.SetCursorStyle(e.cursorStyle, e.cursorColor)
 		s.ShowCursor(cursorVX, cursorVY)
 	} else {
+		e.cursorStyle = tcell.CursorStyleDefault
+		e.cursorColor = tcell.ColorReset
+		s.SetCursorStyle(e.cursorStyle, e.cursorColor)
 		s.HideCursor()
 	}
 	s.Show()
@@ -4905,6 +5353,54 @@ func (b *Buffer) findAllMatches() {
 	b.clearSelection()
 }
 
+func (e *Editor) openFindOrReplace(isReplace bool) {
+	b := e.getActive()
+	var seedQuery string
+	var seedLoc Loc
+	if b.HasSelection() {
+		s, end := b.getSelectionRange()
+		s = b.clampLoc(s)
+		end = b.clampLoc(end)
+		if s.L == end.L && s.C < end.C {
+			candidate := string(b.lines[s.L][s.C:end.C])
+			if utf8.RuneCountInString(candidate) <= 256 {
+				seedQuery = candidate
+				seedLoc = s
+			}
+		}
+	}
+	b.clearSelection()
+	b.searchMode = true
+	b.isReplace = isReplace
+	if isReplace {
+		b.replaceStep = 1
+	} else {
+		b.replaceStep = 0
+	}
+	b.replaceQuery = []rune{}
+	b.matches = []MatchInfo{}
+	b.matchIdx = -1
+	b.inputHOffset = 0
+	if seedQuery != "" {
+		b.searchQuery = []rune(seedQuery)
+		b.inputCX = len(b.searchQuery)
+		b.isInputSelect = true
+		b.inputSelStart = 0
+		b.inputSelEnd = len(b.searchQuery)
+		b.findAllMatches()
+		if len(b.matches) > 0 {
+			b.matchIdx = b.findInitialMatchIdx(seedLoc, false)
+			b.jumpToMatch()
+		}
+	} else {
+		b.searchQuery = []rune{}
+		b.inputCX = 0
+		b.isInputSelect = false
+		b.inputSelStart = 0
+		b.inputSelEnd = 0
+	}
+}
+
 func (b *Buffer) jumpToMatch() {
 	if b.matchIdx < 0 || b.matchIdx >= len(b.matches) {
 		return
@@ -5276,34 +5772,10 @@ func init() {
 			}},
 
 		{ID: "find", Name: "찾기 (Find)", Def: ctrlChord(tcell.KeyCtrlF), NoSnap: true,
-			Fn: func(e *Editor, s tcell.Screen) {
-				b := e.getActive()
-				b.clearSelection()
-				b.searchMode = true
-				b.isReplace = false
-				b.replaceStep = 0
-				b.searchQuery = []rune{}
-				b.replaceQuery = []rune{}
-				b.matches = []MatchInfo{}
-				b.matchIdx = -1
-				b.inputCX = 0
-				b.isInputSelect = false
-			}},
+			Fn: func(e *Editor, s tcell.Screen) { e.openFindOrReplace(false) }},
 
 		{ID: "replace", Name: "바꾸기 (Replace)", Def: ctrlChord(tcell.KeyCtrlR), NoSnap: true,
-			Fn: func(e *Editor, s tcell.Screen) {
-				b := e.getActive()
-				b.clearSelection()
-				b.searchMode = true
-				b.isReplace = true
-				b.replaceStep = 1
-				b.searchQuery = []rune{}
-				b.replaceQuery = []rune{}
-				b.matches = []MatchInfo{}
-				b.matchIdx = -1
-				b.inputCX = 0
-				b.isInputSelect = false
-			}},
+			Fn: func(e *Editor, s tcell.Screen) { e.openFindOrReplace(true) }},
 
 		{ID: "goto_line", Name: "줄 이동 (Go To Line)", Def: ctrlChord(tcell.KeyCtrlG), NoSnap: true,
 			Fn: func(e *Editor, s tcell.Screen) {
@@ -5759,7 +6231,7 @@ func main() {
 		case "-n", "--new":
 			actions = append(actions, StartupAction{Type: "new", ReadOnly: currentRO})
 		case "-v", "--version":
-			fmt.Println("jigedit v1.5.0 - A Sane Editor For The Sane People")
+			fmt.Println("jigedit v1.5.1 - A Sane Editor For The Sane People")
 			os.Exit(0)
 		case "-h", "--help":
 			fmt.Println("Usage: jigedit [FLAGS] [FILENAME]")
@@ -6730,27 +7202,15 @@ func main() {
 
 				if isNewPress {
 					b.isInputSelect = false // 💡 에디터를 직접 누르면 status/search input 선택 영역 해제
-					if clickCount == 1 {
-						if !b.isSelecting {
-							b.isSelecting = true
-							b.selection.Start = loc
-						}
-						b.selection.End = loc
-						b.cursor = loc
-					} else if clickCount == 2 {
-						b.cursor = loc
-						b.selectWordAtCursor()
-					} else if clickCount >= 3 {
-						b.cursor = loc
-						b.selectLineAtCursor()
+					isShift := (ev.Modifiers() & tcell.ModShift) != 0
+					b.handleMousePress(loc, clickCount, isShift)
+					if clickCount >= 3 {
 						clickCount = 0
 					}
 				} else {
-
 					// 💡 마우스가 완벽히 멈춰있을 때는 더블/트리플 클릭 선택 영역을 취소하지 않음!
 					if mx != lastClickX || my != lastClickY {
-						b.selection.End = loc
-						b.cursor = loc
+						b.handleMouseDrag(loc)
 					}
 					// 🟢 O(1) 가상라인 역방향 이동
 					if my < editor.tabHeight && (b.vOffsetL > 0 || b.vOffsetSub > 0) {
@@ -6762,8 +7222,7 @@ func main() {
 						}
 						// 💡 [추가] 스크롤되어 새로 나타난 맨 윗줄 좌표를 즉시 다시 계산해서 주입!
 						loc = b.screenToMemoryPosV(mx, my, editor.tabHeight, editor.cfg)
-						b.selection.End = loc
-						b.cursor = loc
+						b.handleMouseDrag(loc)
 						// 🟢 O(1) 가상라인 순방향 이동
 					} else if my >= h-1 {
 						b.vOffsetSub++
@@ -6778,18 +7237,12 @@ func main() {
 						}
 						// 💡 [추가] 아래쪽도 스크롤 직후 새 줄 좌표를 즉시 동기화!
 						loc = b.screenToMemoryPosV(mx, my, editor.tabHeight, editor.cfg)
-						b.selection.End = loc
-						b.cursor = loc
+						b.handleMouseDrag(loc)
 					}
 				}
 				snapToCursor = true
 			} else {
-				if b.isSelecting {
-					b.isSelecting = false
-					if b.selection.Start == b.selection.End {
-						b.clearSelection()
-					}
-				}
+				b.handleMouseRelease()
 			}
 		case *tcell.EventKey:
 			if editor.inBracketedPaste {
@@ -7587,22 +8040,11 @@ func main() {
 				continue
 			}
 
-			if ev.Key() == tcell.KeyLeft || ev.Key() == tcell.KeyRight || ev.Key() == tcell.KeyUp || ev.Key() == tcell.KeyDown || ev.Key() == tcell.KeyHome || ev.Key() == tcell.KeyEnd || ev.Key() == tcell.KeyPgUp || ev.Key() == tcell.KeyPgDn {
-				if !isShift {
-					b.clearSelection()
-				} else {
-					if !b.isSelecting {
-						b.isSelecting = true
-						b.selection.Start = b.cursor
-						// ponytail: snapshot every extra cursor's pre-move position
-						// as its own selection anchor, so Shift+move extends each
-						// caret's selection independently, mirroring how
-						// selection.Start anchors the primary.
-						if len(b.extraCursors) > 0 {
-							b.extraSelAnchors = append([]Loc(nil), b.extraCursors...)
-						}
-					}
+			if handled, refresh := b.handleNavKey(ev.Key(), isShift, isCtrl, editor.cfg, h-2); handled {
+				if refresh {
+					editor.needsFullRefresh = true
 				}
+				continue
 			}
 
 			switch ev.Key() {
@@ -7617,97 +8059,6 @@ func main() {
 					editor.needsFullRefresh = true
 				}
 				snapToCursor = false
-
-			case tcell.KeyLeft:
-				// ponytail: cursor-count-agnostic (see runMultiCursorMove).
-				b.runMultiCursorMove(func() {
-					if isCtrl {
-						b.moveWordLeft()
-					} else {
-						if b.cursor.C > 0 {
-							_, size := utf8.DecodeLastRune(b.lines[b.cursor.L][:b.cursor.C])
-							b.cursor.C -= size
-						} else if b.cursor.L > 0 {
-							b.cursor.L--
-							b.cursor.C = len(b.lines[b.cursor.L])
-						}
-					}
-				})
-			case tcell.KeyRight:
-				b.runMultiCursorMove(func() {
-					if isCtrl {
-						b.moveWordRight()
-					} else {
-						if b.cursor.C < len(b.lines[b.cursor.L]) {
-							_, size := utf8.DecodeRune(b.lines[b.cursor.L][b.cursor.C:])
-							b.cursor.C += size
-						} else if b.cursor.L < len(b.lines)-1 {
-							b.cursor.L++
-							b.cursor.C = 0
-						}
-					}
-				})
-			case tcell.KeyUp:
-				b.runMultiCursorMove(func() {
-					if isCtrl {
-						b.moveParagraphUp()
-					} else {
-						b.moveCursorVisualLine(-1, editor.cfg, &b.cursor.TargetX)
-					}
-				})
-			case tcell.KeyDown:
-				b.runMultiCursorMove(func() {
-					if isCtrl {
-						b.moveParagraphDown()
-					} else {
-						b.moveCursorVisualLine(1, editor.cfg, &b.cursor.TargetX)
-					}
-				})
-			case tcell.KeyPgUp:
-				b.runMultiCursorMove(func() {
-					b.moveCursorVisualLine(-(h - 2), editor.cfg, &b.cursor.TargetX)
-				})
-			case tcell.KeyPgDn:
-				b.runMultiCursorMove(func() {
-					b.moveCursorVisualLine(h-2, editor.cfg, &b.cursor.TargetX)
-				})
-			case tcell.KeyHome:
-				if isCtrl {
-					b.cursor = Loc{L: 0, C: 0, TargetX: -1}
-					if len(b.extraCursors) > 0 {
-						b.clearExtraCursors() // ponytail: Ctrl+Home collapses multi-cursor
-						editor.needsFullRefresh = true
-					}
-				} else {
-					// ponytail: cursor-count-agnostic, and now soft-wrap-aware
-					// for extra cursors too (previously they used a naive
-					// line-start shortcut instead of the wrapped sub-line).
-					b.runMultiCursorMove(func() {
-						cursorSub := b.getCursorSub(editor.cfg)
-						currentVL := b.vCache[b.cursor.L][cursorSub]
-						b.cursor.C = currentVL.startCX
-					})
-				}
-			case tcell.KeyEnd:
-				if isCtrl {
-					lastLineIdx := len(b.lines) - 1
-					if lastLineIdx < 0 {
-						lastLineIdx = 0
-					}
-					b.cursor = Loc{L: lastLineIdx, C: len(b.lines[lastLineIdx]), TargetX: -1}
-					b.stickToWrapEnd = true
-					if len(b.extraCursors) > 0 {
-						b.clearExtraCursors() // ponytail: Ctrl+End collapses multi-cursor
-						editor.needsFullRefresh = true
-					}
-				} else {
-					b.runMultiCursorMove(func() {
-						cursorSub := b.getCursorSub(editor.cfg)
-						currentVL := b.vCache[b.cursor.L][cursorSub]
-						b.cursor.C = currentVL.endCX
-					})
-					b.stickToWrapEnd = true
-				}
 
 			case tcell.KeyEnter:
 				// ponytail: cursor-count-agnostic -- runMultiCursorInsert
@@ -7816,9 +8167,6 @@ func main() {
 					needsLayout = true
 				}
 
-			}
-			if isShift && b.isSelecting {
-				b.selection.End = b.cursor
 			}
 		}
 	}

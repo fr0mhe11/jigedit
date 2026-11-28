@@ -1,4 +1,3 @@
-[README.md](https://github.com/user-attachments/files/35291691/README.md)
 
 # JigEdit
 
