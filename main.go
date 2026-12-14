@@ -283,6 +283,76 @@ func getTextEncoding(name string) encoding.Encoding {
 
 // 💡 KWrite(Uchardet) 수준의 통계학 기반 언어 감지 엔진 (모든 인코딩 완벽 매핑)
 
+// --- 색 구성표 ---
+//
+// 💡 0~15 번 색은 터미널 테마가 바꿔 버려 대비가 깨질 수 있으므로 256색 터미널에서는 고정 인덱스만 쓴다.
+// 리눅스 콘솔(TTY) 같은 8/16색 터미널에서는 256색 회색들이 전부 검정으로 뭉개지므로
+// 기본 8색으로 만든 별도 구성표를 쓴다. 배경에는 0~7 만 쓰고, 밝은 글자는 Bold 로 낸다.
+type colorScheme struct {
+	// 배경
+	ListBg, SideBg, FrameBg, InputBg, HeadBg, BtnBg tcell.Color
+	FocusBg, SelectBg, PrimaryBg, ToggleBg, ErrBg   tcell.Color
+	TextSelBg, MatchBg, StatusBg, CursorLineBg      tcell.Color
+	// 글자
+	Text, Bright, Dim, Border, Dir, HidDir, Hidden    tcell.Color
+	Link, Accent, FocusFg, FocusAccent, SelectFg      tcell.Color
+	SelectAccent, BtnFg, ToggleFg, TextSelFg, MatchFg tcell.Color
+	StatusFg, LineNum                                 tcell.Color
+}
+
+var scheme256 = func() colorScheme {
+	c := tcell.PaletteColor
+	return colorScheme{
+		// 배경 (어두운 순): 목록 < 사이드바 < 테두리 < 입력창 < 헤더 < 버튼
+		ListBg: c(234), SideBg: c(236), FrameBg: c(237), InputBg: c(238), HeadBg: c(239), BtnBg: c(241),
+		FocusBg: c(24), SelectBg: c(31), PrimaryBg: c(29), ToggleBg: c(179), ErrBg: c(124),
+		TextSelBg: c(25), MatchBg: c(179), StatusBg: c(252), CursorLineBg: c(236),
+
+		Text: c(252), Bright: c(231), Dim: c(246), Border: c(245),
+		Dir: c(117), HidDir: c(73), Hidden: c(144), Link: c(176), Accent: c(221),
+		FocusFg: c(231), FocusAccent: c(221), SelectFg: c(231), SelectAccent: c(221),
+		BtnFg: c(231), ToggleFg: c(234), TextSelFg: c(231), MatchFg: c(234),
+		StatusFg: c(234), LineNum: c(244),
+	}
+}()
+
+var scheme8 = func() colorScheme {
+	black, red, green, yellow := tcell.ColorBlack, tcell.ColorMaroon, tcell.ColorGreen, tcell.ColorOlive
+	blue, magenta, cyan, white := tcell.ColorNavy, tcell.ColorPurple, tcell.ColorTeal, tcell.ColorSilver
+	return colorScheme{
+		ListBg: black, SideBg: black, FrameBg: blue, InputBg: blue, HeadBg: blue, BtnBg: white,
+		FocusBg: cyan, SelectBg: white, PrimaryBg: green, ToggleBg: yellow, ErrBg: red,
+		// 8색에는 은은한 회색이 없어 현재 줄은 배경 대신 줄 번호로만 표시한다.
+		TextSelBg: cyan, MatchBg: yellow, StatusBg: white, CursorLineBg: tcell.ColorDefault,
+
+		Text: white, Bright: white, Dim: white, Border: white,
+		Dir: cyan, HidDir: cyan, Hidden: yellow, Link: magenta, Accent: yellow,
+		FocusFg: black, FocusAccent: black, SelectFg: black, SelectAccent: red,
+		BtnFg: black, ToggleFg: black, TextSelFg: black, MatchFg: black,
+		StatusFg: black, LineNum: cyan,
+	}
+}()
+
+// clr 는 지금 화면에 쓰는 구성표다. 그리기는 메인 고루틴에서만 하므로 잠금이 필요 없다.
+var clr = scheme256
+
+func useColorScheme(colors int) {
+	if colors >= 256 {
+		clr = scheme256
+	} else {
+		clr = scheme8
+	}
+}
+
+// readable 은 8색 터미널에서 검정 글자의 Bold 를 뗀다.
+// 💡 리눅스 콘솔은 bold+black 을 어두운 회색으로 그려서 밝은 배경 위 글자가 흐려진다.
+func readable(st tcell.Style) tcell.Style {
+	if fg, _, _ := st.Decompose(); fg == tcell.ColorBlack && clr.SelectFg == tcell.ColorBlack {
+		return st.Bold(false)
+	}
+	return st
+}
+
 // --- [ 2. 자료구조 정의 ] ---
 
 // 💡 메모리 할당이 전혀 없는 초고속 단일 라인 체크섬 함수
@@ -569,6 +639,7 @@ type Editor struct {
 	filePicker       *FilePicker
 	confirmDialog    *ConfirmDialog
 	lastPickerDir    string
+	pickerPrefs      *fpPrefs // 세션 동안 기억하는 피커 정렬/숨김/필터 토글 (nil 이면 기본값)
 	prevFilePicker   bool
 	prevConfirm      bool
 	startupActions   []StartupAction
@@ -980,6 +1051,10 @@ func (e *Editor) showKeybindMenu() {
 			label = T("menu.keybind.unbound")
 		}
 		id := a.ID
+		// 💡 에디터 단축키와 파일 피커 단축키의 경계에 구분선(이름 없는 항목)을 넣는다.
+		if i > 0 && Actions[i-1].Scope != a.Scope {
+			e.keyMenuItems = append(e.keyMenuItems, PaletteItem{})
+		}
 		e.keyMenuItems = append(e.keyMenuItems, PaletteItem{
 			Name:     actionDisplayName(a),
 			Shortcut: label,
@@ -1034,6 +1109,14 @@ func (e *Editor) backToKeybindList() {
 		e.keyMenuCursor = want
 	}
 	e.followKeybindCursor()
+}
+
+// 💡 커서가 구분선에 걸리면 이동하던 방향(dir: +1/-1)으로 한 칸 더 간다.
+// 구분선은 목록의 처음이나 끝에 오지 않으므로 범위 검사는 필요 없다.
+func (e *Editor) skipKeybindSeparator(dir int) {
+	if c := e.keyMenuCursor; c >= 0 && c < len(e.keyMenuItems) && e.keyMenuItems[c].Name == "" {
+		e.keyMenuCursor += dir
+	}
 }
 
 // 💡 선택 항목이 보이도록 스크롤 창을 맞춘다. menuScrollOffset 은 모든 메뉴가
@@ -3670,6 +3753,10 @@ func (e *Editor) draw(s tcell.Screen) {
 	}
 
 	b := e.getActive()
+	useColorScheme(s.Colors())
+	on := func(bg, fg tcell.Color) tcell.Style {
+		return tcell.StyleDefault.Background(bg).Foreground(fg)
+	}
 
 	// 🟢 [완벽 최적화 엔진] 전체 렌더링 vs 부분 렌더링 분기점
 	forceAllDirty := false
@@ -3708,7 +3795,7 @@ func (e *Editor) draw(s tcell.Screen) {
 	}
 	setCell := func(x, y int, r rune, comb []rune, style tcell.Style) {
 		if x >= 0 && x < w && y >= 0 && y < h {
-			s.SetContent(x, y, r, comb, style)
+			s.SetContent(x, y, r, comb, readable(style))
 		}
 	}
 
@@ -3718,8 +3805,8 @@ func (e *Editor) draw(s tcell.Screen) {
 		textMaxWidth = 1
 	}
 
-	tabStyle := tcell.StyleDefault.Background(tcell.ColorDarkGray).Foreground(tcell.ColorWhite)
-	activeTabStyle := tcell.StyleDefault.Background(tcell.ColorDefault).Foreground(tcell.ColorWhite).Bold(true)
+	tabStyle := on(clr.HeadBg, clr.Text)
+	activeTabStyle := on(clr.FocusBg, clr.FocusFg).Bold(true)
 
 	e.tabBounds = []TabBound{}
 	tabX, tabY := 0, 0
@@ -3762,11 +3849,11 @@ func (e *Editor) draw(s tcell.Screen) {
 	currentRenderY := e.tabHeight
 
 	defaultStyle := tcell.StyleDefault.Background(tcell.ColorDefault).Foreground(tcell.ColorDefault)
-	lineNumStyle := tcell.StyleDefault.Background(tcell.ColorDefault).Foreground(tcell.ColorDarkGray)
-	statusStyle := tcell.StyleDefault.Background(tcell.ColorWhite).Foreground(tcell.ColorBlack)
-	selectedStyle := tcell.StyleDefault.Background(tcell.ColorDeepSkyBlue).Foreground(tcell.ColorWhite)
-	highlightStyle := tcell.StyleDefault.Background(tcell.Color236).Foreground(tcell.ColorDefault)
-	matchHighlightStyle := tcell.StyleDefault.Background(tcell.ColorYellow).Foreground(tcell.ColorBlack)
+	lineNumStyle := on(tcell.ColorDefault, clr.LineNum)
+	statusStyle := on(clr.StatusBg, clr.StatusFg)
+	selectedStyle := on(clr.TextSelBg, clr.TextSelFg)
+	highlightStyle := on(clr.CursorLineBg, tcell.ColorDefault)
+	matchHighlightStyle := on(clr.MatchBg, clr.MatchFg)
 
 	selStart, selEnd := b.getSelectionRange()
 	selStart = b.clampLoc(selStart) // 🟢 선택 영역 좌표 보정
@@ -3854,10 +3941,14 @@ func (e *Editor) draw(s tcell.Screen) {
 		}
 
 		if e.cfg.ShowLineNumbers {
+			numStyle := lineNumStyle
+			if e.cfg.HighlightLine && lineIdx == b.cursor.L {
+				numStyle = lineNumStyle.Foreground(clr.Accent).Bold(true)
+			}
 			if !vl.isWrapped {
 				lineNumStr := sprintfRight(lineIdx+1, lineNumWidth-1) + " "
 				for x, r := range lineNumStr {
-					setCell(x, currentRenderY, r, nil, lineNumStyle)
+					setCell(x, currentRenderY, r, nil, numStyle)
 				}
 			} else {
 				for x := 0; x < lineNumWidth; x++ {
@@ -4031,7 +4122,7 @@ func (e *Editor) draw(s tcell.Screen) {
 		showRightIndicator := vlWidth > b.hOffset+textMaxWidth
 
 		if showLeftIndicator || showRightIndicator {
-			indicatorStyle := lineStyle.Foreground(tcell.ColorDarkCyan).Bold(true)
+			indicatorStyle := lineStyle.Foreground(clr.LineNum).Bold(true)
 
 			if showLeftIndicator {
 				indX := lineNumWidth - 1
@@ -4104,7 +4195,7 @@ func (e *Editor) draw(s tcell.Screen) {
 			promptMsg = Tf("prompt.alert", e.alertMessage)
 		}
 
-		promptStyle := tcell.StyleDefault.Background(tcell.ColorRed).Foreground(tcell.ColorWhite).Bold(true)
+		promptStyle := on(clr.ErrBg, clr.Bright).Bold(true)
 
 		currentX := 0
 		for _, r := range promptMsg {
@@ -4249,7 +4340,7 @@ func (e *Editor) draw(s tcell.Screen) {
 			rightArrow := totalW-b.inputHOffset > maxW-leftArrowVal
 
 			if leftArrowVal == 1 {
-				setCell(currentX, h-1, '<', nil, tcell.StyleDefault.Foreground(tcell.ColorYellow).Bold(true))
+				setCell(currentX, h-1, '<', nil, on(clr.FocusBg, clr.FocusAccent).Bold(true))
 				currentX++
 			}
 
@@ -4277,7 +4368,7 @@ func (e *Editor) draw(s tcell.Screen) {
 			}
 
 			if rightArrow {
-				setCell(inputBoxEnd-1, h-1, '>', nil, tcell.StyleDefault.Foreground(tcell.ColorYellow).Bold(true))
+				setCell(inputBoxEnd-1, h-1, '>', nil, on(clr.FocusBg, clr.FocusAccent).Bold(true))
 				currentX = inputBoxEnd
 			}
 
@@ -4309,7 +4400,7 @@ func (e *Editor) draw(s tcell.Screen) {
 		}
 		cursorVY = h - 1
 
-		closeStyle := tcell.StyleDefault.Background(tcell.ColorRed).Foreground(tcell.ColorWhite).Bold(true)
+		closeStyle := on(clr.ErrBg, clr.Bright).Bold(true)
 		for i, r := range closeBtn {
 			if b.closeBtnStartX+i < w {
 				setCell(b.closeBtnStartX+i, h-1, r, nil, closeStyle)
@@ -4379,7 +4470,7 @@ func (e *Editor) draw(s tcell.Screen) {
 			}
 		}
 		b.encodeBtnX1 = currentX
-		encodeStyle := tcell.StyleDefault.Background(tcell.ColorDarkCyan).Foreground(tcell.ColorWhite).Bold(true)
+		encodeStyle := on(clr.FocusBg, clr.FocusFg).Bold(true)
 		for _, r := range encodeStr {
 			if currentX < w {
 				setCell(currentX, h-1, r, nil, encodeStyle)
@@ -4486,9 +4577,9 @@ func (e *Editor) draw(s tcell.Screen) {
 			}
 		}
 
-		borderStyle := tcell.StyleDefault.Background(tcell.ColorDarkBlue).Foreground(tcell.ColorWhite)
-		itemStyle := tcell.StyleDefault.Background(tcell.ColorBlack).Foreground(tcell.ColorWhite)
-		selectedStyle := tcell.StyleDefault.Background(tcell.ColorWhite).Foreground(tcell.ColorBlack).Bold(true)
+		borderStyle := on(clr.FrameBg, clr.Bright)
+		itemStyle := on(clr.SideBg, clr.Text)
+		selectedStyle := on(clr.SelectBg, clr.SelectFg).Bold(true)
 
 		visibleItems := pHeight - 2
 
@@ -4516,7 +4607,7 @@ func (e *Editor) draw(s tcell.Screen) {
 						// 💡 상단 스크롤 화살표 표시
 						if startIdx > 0 && x == pWidth-3 {
 							r = '▲'
-							style = borderStyle.Foreground(tcell.ColorYellow).Bold(true)
+							style = borderStyle.Foreground(clr.Accent).Bold(true)
 						}
 					}
 					if y == pHeight-1 && x > 0 && x < pWidth-1 {
@@ -4524,7 +4615,7 @@ func (e *Editor) draw(s tcell.Screen) {
 						// 💡 하단 스크롤 화살표 표시
 						if startIdx+visibleItems < len(items) && x == pWidth-3 {
 							r = '▼'
-							style = borderStyle.Foreground(tcell.ColorYellow).Bold(true)
+							style = borderStyle.Foreground(clr.Accent).Bold(true)
 						}
 					}
 					if x == 0 && y > 0 && y < pHeight-1 {
@@ -4563,6 +4654,14 @@ func (e *Editor) draw(s tcell.Screen) {
 		for i := 0; i < visibleItems && startIdx+i < len(items); i++ {
 			idx := startIdx + i
 			item := items[idx]
+			if item.Name == "" { // 구분선
+				setCell(pX, pY+1+i, '├', nil, borderStyle)
+				for x := 1; x < pWidth-1; x++ {
+					setCell(pX+x, pY+1+i, '─', nil, itemStyle)
+				}
+				setCell(pX+pWidth-1, pY+1+i, '┤', nil, borderStyle)
+				continue
+			}
 			style := itemStyle
 			if idx == cursor {
 				style = selectedStyle
@@ -5540,6 +5639,12 @@ func init() {
 
 		{ID: "fp_new_dir", Name: "[파일 피커] 새 폴더 (File Picker: New Folder)", Scope: actionScopeFilePicker, Def: ctrlChord(tcell.KeyCtrlN),
 			Fn: func(e *Editor, s tcell.Screen) { e.fpActionNewDir() }},
+
+		{ID: "fp_filter_case", Name: "[파일 피커] 필터 대소문자 구분 (File Picker: Filter Match Case)", Scope: actionScopeFilePicker, Def: altRuneChord('c'),
+			Fn: func(e *Editor, s tcell.Screen) { e.fpActionFilterCase() }},
+
+		{ID: "fp_filter_regex", Name: "[파일 피커] 필터 정규식 (File Picker: Filter Regex)", Scope: actionScopeFilePicker, Def: altRuneChord('r'),
+			Fn: func(e *Editor, s tcell.Screen) { e.fpActionFilterRegex() }},
 	}
 
 	actionByID = make(map[string]*ActionDef, len(Actions))
@@ -5903,7 +6008,7 @@ func main() {
 		case "-n", "--new":
 			actions = append(actions, StartupAction{Type: "new", ReadOnly: currentRO})
 		case "-v", "--version":
-			fmt.Println("jigedit v1.5.0 - A Sane Editor For The Sane People")
+			fmt.Println("jigedit v1.6.0 - A Sane Editor For The Sane People")
 			os.Exit(0)
 		case "-h", "--help":
 			fmt.Println("Usage: jigedit [FLAGS] [FILENAME]")
@@ -6388,7 +6493,7 @@ func main() {
 					clickIdx := my - editor.keyMenuY - 1
 					if clickIdx >= 0 && clickIdx < visibleItems {
 						targetItemIdx := editor.menuScrollOffset + clickIdx
-						if targetItemIdx >= 0 && targetItemIdx < len(editor.keyMenuItems) {
+						if targetItemIdx >= 0 && targetItemIdx < len(editor.keyMenuItems) && editor.keyMenuItems[targetItemIdx].Name != "" {
 							if mouseMoved {
 								editor.keyMenuCursor = targetItemIdx
 								needsLayout = true
@@ -7353,6 +7458,12 @@ func main() {
 
 				// 💡 자동 스크롤 추적 보정 (캡처 화면으로 넘어갔으면 건드리지 않는다)
 				if editor.keyMenuState == 1 {
+					switch ev.Key() {
+					case tcell.KeyUp, tcell.KeyPgUp:
+						editor.skipKeybindSeparator(-1)
+					case tcell.KeyDown, tcell.KeyPgDn:
+						editor.skipKeybindSeparator(1)
+					}
 					editor.followKeybindCursor()
 				}
 				editor.needsFullRefresh = true

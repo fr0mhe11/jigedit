@@ -126,6 +126,8 @@ var langEN = map[string]string{
 	"action.fp_edit_path":     "[File Picker] Edit Path",
 	"action.fp_filter":        "[File Picker] Filter",
 	"action.fp_new_dir":       "[File Picker] New Folder",
+	"action.fp_filter_case":   "[File Picker] Filter: Match Case",
+	"action.fp_filter_regex":  "[File Picker] Filter: Regular Expression",
 
 	// --- 메뉴 ---
 	"menu.palette.title":   " Command Palette ",
@@ -246,6 +248,7 @@ var langEN = map[string]string{
 	"fp.empty.filter":        " (No matching files or folders)",
 	"fp.summary.full":        " %d items (%d dirs, %d files) · %s ",
 	"fp.summary.short":       " %d (%dD, %dF) ",
+	"fp.summary.matches":     " %d matches ",
 	"fp.hint.default":        " Alt+Left/Right:Back/Fwd  Tab:Pane  Ctrl+L:Path  Ctrl+N:NewDir  Ctrl+H:Hidden  Esc:Cancel ",
 	"fp.hint.nav":            "Back/Fwd",
 	"fp.hint.pane":           "Pane",
@@ -255,6 +258,9 @@ var langEN = map[string]string{
 	"fp.hint.cancel_lbl":     "Cancel",
 	"fp.hint.path":           " Enter:Go  Tab:Complete  Esc:Back ",
 	"fp.hint.new_dir":        " Enter:Create  Esc:Cancel ",
+	"fp.hint.case_lbl":       "Case",
+	"fp.hint.regex_lbl":      "Regex",
+	"fp.hint.clear_lbl":      "Clear",
 	"fp.err.open_dir":        "Failed to open: %v",
 	"fp.err.empty_name":      "Please enter a file name.",
 	"fp.err.not_found":       "File not found: %s",
@@ -276,7 +282,7 @@ var langEN = map[string]string{
 	"err.no_such_dir":    "Warning: directory does not exist (%s)",
 
 	// --- CLI ---
-	"cli.version":      "jigedit v1.4.0 - A Sane Editor For The Sane People",
+	"cli.version":      "jigedit v1.6.0 - A Sane Editor For The Sane People",
 	"cli.help.usage":   "Usage: jigedit [FLAGS] [FILENAME]",
 	"cli.help.stack":   "[FLAGS] (except -h,-v) can be stacked",
 	"cli.help.open":    "  -o, --open      Open file picker to select files",
@@ -328,6 +334,8 @@ var langKO = map[string]string{
 	"action.fp_edit_path":     "[파일 피커] 경로 편집",
 	"action.fp_filter":        "[파일 피커] 필터",
 	"action.fp_new_dir":       "[파일 피커] 새 폴더",
+	"action.fp_filter_case":   "[파일 피커] 필터: 대소문자 구분",
+	"action.fp_filter_regex":  "[파일 피커] 필터: 정규식",
 
 	// --- 메뉴 ---
 	"menu.palette.title":   " 커맨드 팔레트 ",
@@ -446,6 +454,7 @@ var langKO = map[string]string{
 	"fp.empty.filter":        " (일치하는 파일이나 폴더가 없습니다)",
 	"fp.summary.full":        " %d개 항목 (폴더 %d, 파일 %d) · %s ",
 	"fp.summary.short":       " %d개 (폴더 %d, 파일 %d) ",
+	"fp.summary.matches":     " %d개 일치 ",
 	"fp.hint.default":        " Alt+Left/Right:뒤로/앞으로  Tab:영역전환  Ctrl+L:경로  Ctrl+N:새폴더  Ctrl+H:숨김  Esc:취소 ",
 	"fp.hint.nav":            "뒤로/앞으로",
 	"fp.hint.pane":           "영역전환",
@@ -455,6 +464,9 @@ var langKO = map[string]string{
 	"fp.hint.cancel_lbl":     "취소",
 	"fp.hint.path":           " Enter:이동  Tab:자동완성  Esc:돌아가기 ",
 	"fp.hint.new_dir":        " Enter:폴더생성  Esc:취소 ",
+	"fp.hint.case_lbl":       "대소문자",
+	"fp.hint.regex_lbl":      "정규식",
+	"fp.hint.clear_lbl":      "지우기",
 	"fp.err.open_dir":        "열기 실패: %v",
 	"fp.err.empty_name":      "파일 이름을 입력해 주세요.",
 	"fp.err.not_found":       "파일을 찾을 수 없습니다: %s",
@@ -476,7 +488,7 @@ var langKO = map[string]string{
 	"err.no_such_dir":    "경고: 디렉토리가 존재하지 않습니다 (%s)",
 
 	// --- CLI ---
-	"cli.version":      "jigedit v1.4.0 - A Sane Editor For The Sane People",
+	"cli.version":      "jigedit v1.6.0 - A Sane Editor For The Sane People",
 	"cli.help.usage":   "사용법: jigedit [플래그] [파일명]",
 	"cli.help.stack":   "[플래그] 는 (-h, -v 를 빼고) 겹쳐 쓸 수 있습니다",
 	"cli.help.open":    "  -o, --open      파일 선택 창을 엽니다",

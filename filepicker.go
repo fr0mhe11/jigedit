@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -32,6 +33,14 @@ const (
 	fpFocusFilename
 	fpFocusPath
 	fpFocusNewDir
+)
+
+type fpDragTarget int
+
+const (
+	fpDragNone fpDragTarget = iota
+	fpDragList
+	fpDragPlaces
 )
 
 type fpSortCol int
@@ -361,14 +370,29 @@ type FilePicker struct {
 	totalFileBytes int64
 
 	// 마우스 호버 / 스크롤바 드래그 상태
-	hoverListIdx      int
-	hoverPlaceIdx     int
-	draggingScrollbar bool
+	hoverListIdx  int
+	hoverPlaceIdx int
+	dragTarget    fpDragTarget // 드래그 중인 스크롤바 (목록 / Places)
 
-	filterInput   fpTextInput
+	// 필터 (fzf 퍼지 + Konsole 식 토글). matches 는 entries 와 인덱스가 맞춰져 있다.
+	filterInput fpTextInput
+	filterCase  bool // [Aa] 대소문자 구분
+	filterRegex bool // [.*] 정규식
+	filterErr   bool // 정규식 오류
+	matches     []fpMatch
+	matchCount  int
+
 	filenameInput fpTextInput
 	pathInput     fpTextInput
-	newDirInput   fpTextInput
+	// 경로 자동완성 후보 팝업 (Ctrl+L 에서 Tab)
+	complOpen   bool
+	complBase   string
+	complCands  []fpCand
+	complIdx    int // -1: 아직 고르지 않음
+	complScroll int
+	complRows   int    // 마지막 렌더링에서 보인 행 수
+	complBox    fpRect // 팝업 첫 행의 X 범위와 Y
+	newDirInput fpTextInput
 
 	errorMsg string
 
@@ -382,6 +406,7 @@ type FilePicker struct {
 	listX1, listX2         int
 	listY1, listY2         int
 	scrollbarX             int
+	placesScrollbarX       int
 
 	backBtn        fpRect
 	fwdBtn         fpRect
@@ -395,13 +420,27 @@ type FilePicker struct {
 	colDateHdr     fpRect
 	scrollUpBtn    fpRect
 	scrollDownBtn  fpRect
+	placesUpBtn    fpRect
+	placesDownBtn  fpRect
 	filterBox      fpRect
+	caseBtn        fpRect
+	regexBtn       fpRect
 	bottomInputBox fpRect
 	okBtn          fpRect
 	cancelBtn      fpRect
 
 	cursorX int
 	cursorY int
+}
+
+// fpPrefs 는 피커를 닫았다 다시 열어도 유지되는 표시 설정이다.
+// 💡 세션 동안만 기억한다 (config.json 에는 쓰지 않음: 설정 없는 에디터 철학).
+type fpPrefs struct {
+	sortCol     fpSortCol
+	sortAsc     bool
+	showHidden  bool
+	filterCase  bool
+	filterRegex bool
 }
 
 // ConfirmDialog 는 대용량 파일 경고 및 덮어쓰기 확인을 위한 TUI 모달 대화상자다.
@@ -580,19 +619,21 @@ func buildPlaces(startDir string) []fpPlace {
 
 func newFilePicker(mode FilePickerMode, startDir, defaultName string, readOnly bool, onSelect func(string), onCancel func()) *FilePicker {
 	fp := &FilePicker{
-		mode:          mode,
-		readOnly:      readOnly,
-		showHidden:    true, // 💡 기본값: 닷파일 및 숨김 폴더 전체 표시
-		sortCol:       fpSortName,
-		sortAsc:       true,
-		historyIdx:    -1,
-		hoverListIdx:  -1,
-		hoverPlaceIdx: -1,
-		scrollbarX:    -1,
-		onSelect:      onSelect,
-		onCancel:      onCancel,
-		cursorX:       -1,
-		cursorY:       -1,
+		mode:             mode,
+		readOnly:         readOnly,
+		showHidden:       true, // 💡 기본값: 닷파일 및 숨김 폴더 전체 표시
+		sortCol:          fpSortName,
+		sortAsc:          true,
+		historyIdx:       -1,
+		hoverListIdx:     -1,
+		hoverPlaceIdx:    -1,
+		scrollbarX:       -1,
+		placesScrollbarX: -1,
+		onSelect:         onSelect,
+		onCancel:         onCancel,
+		complIdx:         -1,
+		cursorX:          -1,
+		cursorY:          -1,
 	}
 	if mode == fpModeSaveAs {
 		fp.focus = fpFocusFilename
@@ -667,16 +708,8 @@ func (fp *FilePicker) sortEntries() {
 		}
 
 		if cmp == 0 {
-			la, lb := strings.ToLower(a.Name), strings.ToLower(b.Name)
-			if la < lb {
-				cmp = -1
-			} else if la > lb {
-				cmp = 1
-			} else if a.Name < b.Name {
-				cmp = -1
-			} else if a.Name > b.Name {
-				cmp = 1
-			}
+			// 💡 자연 정렬: file2 < file10 (Dolphin 과 동일)
+			cmp = naturalCompare(a.Name, b.Name)
 			// 크기/수정일이 동률일 때는 이름 오름차순으로 안정 정렬
 			if fp.sortCol != fpSortName {
 				return cmp < 0
@@ -687,6 +720,346 @@ func (fp *FilePicker) sortEntries() {
 		}
 		return cmp > 0
 	})
+}
+
+func isASCIIDigit(r rune) bool { return r >= '0' && r <= '9' }
+
+// naturalCompare 는 숫자 구간을 수치로 비교하는 자연 정렬 비교 함수다 (file2 < file10).
+// 숫자 외 구간은 대소문자를 무시해 비교하고, 완전히 같으면 원본 바이트 순서로 결정한다.
+func naturalCompare(a, b string) int {
+	ar, br := []rune(a), []rune(b)
+	i, j := 0, 0
+	for i < len(ar) && j < len(br) {
+		if isASCIIDigit(ar[i]) && isASCIIDigit(br[j]) {
+			si, sj := i, j
+			for i < len(ar) && isASCIIDigit(ar[i]) {
+				i++
+			}
+			for j < len(br) && isASCIIDigit(br[j]) {
+				j++
+			}
+			// 앞자리 0 을 떼고 자릿수 -> 사전순으로 비교하면 길이 제한 없이 수치 비교가 된다.
+			na := strings.TrimLeft(string(ar[si:i]), "0")
+			nb := strings.TrimLeft(string(br[sj:j]), "0")
+			if len(na) != len(nb) {
+				if len(na) < len(nb) {
+					return -1
+				}
+				return 1
+			}
+			if c := strings.Compare(na, nb); c != 0 {
+				return c
+			}
+			continue
+		}
+		ca, cb := unicode.ToLower(ar[i]), unicode.ToLower(br[j])
+		if ca != cb {
+			if ca < cb {
+				return -1
+			}
+			return 1
+		}
+		i++
+		j++
+	}
+	if i < len(ar) {
+		return 1
+	}
+	if j < len(br) {
+		return -1
+	}
+	// a01 과 a1 처럼 수치상 같으면 원본 바이트 순서로 결정 (정렬 안정성)
+	return strings.Compare(a, b)
+}
+
+// --- 필터 매칭 엔진 (fzf 식 퍼지 + 정규식) ---
+
+// fpMatch 는 fp.entries 와 인덱스가 맞춰진 필터 일치 정보다. pos 는 이름의 룬 인덱스.
+type fpMatch struct {
+	hit bool
+	pos []int
+}
+
+const (
+	fzScoreMatch       = 16
+	fzGapStart         = -3
+	fzGapExtension     = -1
+	fzBonusBoundary    = 8
+	fzBonusCamel       = 7
+	fzBonusConsecutive = 4
+	fzFirstCharFactor  = 2
+)
+
+const (
+	fzClassNonWord = iota
+	fzClassLower
+	fzClassUpper
+	fzClassDigit
+	fzClassLetter // 대소문자가 없는 문자 (한글 등)
+)
+
+func fzCharClass(r rune) int {
+	switch {
+	case unicode.IsLower(r):
+		return fzClassLower
+	case unicode.IsUpper(r):
+		return fzClassUpper
+	case unicode.IsDigit(r):
+		return fzClassDigit
+	case unicode.IsLetter(r):
+		return fzClassLetter
+	}
+	return fzClassNonWord
+}
+
+// fzBonus 는 prev 다음에 오는 cur 위치에서 일치했을 때의 위치 가산점이다.
+func fzBonus(prev, cur int) int {
+	if cur == fzClassNonWord {
+		return 0
+	}
+	if prev == fzClassNonWord {
+		return fzBonusBoundary // 이름 시작, '_' '-' '.' ' ' 뒤
+	}
+	if prev == fzClassLower && cur == fzClassUpper {
+		return fzBonusCamel // camelCase
+	}
+	if prev != fzClassDigit && cur == fzClassDigit {
+		return fzBonusCamel // 문자 -> 숫자 전환
+	}
+	return 0
+}
+
+// fuzzyMatch 는 fzf v1 알고리즘으로 query 가 name 의 부분열인지 보고 점수와 일치 위치를 돌려준다.
+// 앞으로 훑어 첫 일치 구간의 끝을 찾고, 거기서 뒤로 되짚어 가장 짧은 시작점을 고른 뒤 점수를 매긴다.
+func fuzzyMatch(name, query []rune, caseSensitive bool) (int, []int, bool) {
+	if len(query) == 0 {
+		return 0, nil, true
+	}
+	fold := func(r rune) rune {
+		if caseSensitive {
+			return r
+		}
+		return unicode.ToLower(r)
+	}
+
+	// 1. 정방향: query 를 끝까지 소비하는 첫 위치(end) 찾기
+	qi := 0
+	end := -1
+	for i, r := range name {
+		if fold(r) == fold(query[qi]) {
+			qi++
+			if qi == len(query) {
+				end = i
+				break
+			}
+		}
+	}
+	if end < 0 {
+		return 0, nil, false
+	}
+
+	// 2. 역방향: end 에서 거꾸로 query 를 소비해 가장 가까운 시작점(start) 찾기
+	qi = len(query) - 1
+	start := end
+	for i := end; i >= 0; i-- {
+		if fold(name[i]) == fold(query[qi]) {
+			qi--
+			if qi < 0 {
+				start = i
+				break
+			}
+		}
+	}
+
+	// 3. [start, end] 구간에서 탐욕적으로 위치를 다시 잡으며 점수 계산
+	score := 0
+	pos := make([]int, 0, len(query))
+	prevClass := fzClassNonWord
+	if start > 0 {
+		prevClass = fzCharClass(name[start-1])
+	}
+	inGap := false
+	consecutive := 0
+	firstBonus := 0
+	qi = 0
+	for i := start; i <= end; i++ {
+		r := name[i]
+		class := fzCharClass(r)
+		if qi < len(query) && fold(r) == fold(query[qi]) {
+			pos = append(pos, i)
+			score += fzScoreMatch
+			bonus := fzBonus(prevClass, class)
+			if consecutive == 0 {
+				firstBonus = bonus
+			} else {
+				// 연속 일치 덩어리는 첫 글자의 경계 가산점을 이어받는다 (fzf 와 동일)
+				if bonus >= fzBonusBoundary && bonus > firstBonus {
+					firstBonus = bonus
+				}
+				if firstBonus > bonus {
+					bonus = firstBonus
+				}
+				if bonus < fzBonusConsecutive {
+					bonus = fzBonusConsecutive
+				}
+			}
+			if qi == 0 {
+				score += bonus * fzFirstCharFactor
+			} else {
+				score += bonus
+			}
+			inGap = false
+			consecutive++
+			qi++
+		} else {
+			if inGap {
+				score += fzGapExtension
+			} else {
+				score += fzGapStart
+			}
+			inGap = true
+			consecutive = 0
+			firstBonus = 0
+		}
+		prevClass = class
+	}
+	return score, pos, true
+}
+
+// regexMatchPositions 는 정규식의 모든 일치 구간을 이름의 룬 인덱스로 바꿔 돌려준다.
+func regexMatchPositions(re *regexp.Regexp, name string) ([]int, bool) {
+	locs := re.FindAllStringIndex(name, -1)
+	if locs == nil {
+		return nil, false
+	}
+	var pos []int
+	runeIdx := 0
+	li := 0
+	for byteIdx := range name {
+		for li < len(locs) && byteIdx >= locs[li][1] {
+			li++
+		}
+		if li >= len(locs) {
+			break
+		}
+		if byteIdx >= locs[li][0] {
+			pos = append(pos, runeIdx)
+		}
+		runeIdx++
+	}
+	return pos, true
+}
+
+// buildMatcher 는 필터 입력과 토글([Aa] [.*]) 상태로 매칭 함수를 만든다.
+// 쿼리가 비었거나 정규식이 잘못됐으면 nil 을 돌려준다 (이때는 필터를 적용하지 않는다).
+func (fp *FilePicker) buildMatcher() func(name string) (int, []int, bool) {
+	fp.filterErr = false
+	raw := strings.TrimSpace(fp.filterInput.text())
+	if raw == "" {
+		return nil
+	}
+	if fp.filterRegex {
+		pat := raw
+		if !fp.filterCase {
+			pat = "(?i)" + pat
+		}
+		re, err := regexp.Compile(pat)
+		if err != nil {
+			fp.filterErr = true
+			return nil
+		}
+		return func(name string) (int, []int, bool) {
+			pos, ok := regexMatchPositions(re, name)
+			return 0, pos, ok
+		}
+	}
+	// 💡 fzf 처럼 공백으로 나눈 각 단어가 모두 일치해야 한다 (AND)
+	terms := strings.Fields(raw)
+	queries := make([][]rune, len(terms))
+	for i, t := range terms {
+		queries[i] = []rune(t)
+	}
+	caseSensitive := fp.filterCase
+	return func(name string) (int, []int, bool) {
+		nr := []rune(name)
+		total := 0
+		var pos []int
+		for _, q := range queries {
+			s, p, ok := fuzzyMatch(nr, q, caseSensitive)
+			if !ok {
+				return 0, nil, false
+			}
+			total += s
+			pos = append(pos, p...)
+		}
+		return total, pos, true
+	}
+}
+
+// rebuildVisible 는 allEntries 에 숨김 표시와 필터를 적용해 entries/matches 와 상태 요약을 다시 만든다.
+// 커서와 스크롤은 건드리지 않는다 (호출자가 정한다).
+func (fp *FilePicker) rebuildVisible() {
+	match := fp.buildMatcher()
+	active := match != nil
+
+	type ranked struct {
+		ent   FileEntry
+		m     fpMatch
+		score int
+	}
+	rows := make([]ranked, 0, len(fp.allEntries))
+	fp.dirCount = 0
+	fp.fileCount = 0
+	fp.totalFileBytes = 0
+	fp.matchCount = 0
+
+	for _, ent := range fp.allEntries {
+		if ent.IsParent {
+			if !active {
+				rows = append(rows, ranked{ent: ent})
+			}
+			continue
+		}
+		if !fp.showHidden && ent.IsHidden {
+			continue
+		}
+		var m fpMatch
+		score := 0
+		if active {
+			s, pos, ok := match(ent.Name)
+			if ok {
+				m = fpMatch{hit: true, pos: pos}
+				score = s
+				fp.matchCount++
+			} else {
+				continue
+			}
+		}
+		rows = append(rows, ranked{ent: ent, m: m, score: score})
+		if ent.IsDir {
+			fp.dirCount++
+		} else {
+			fp.fileCount++
+			fp.totalFileBytes += ent.Size
+		}
+	}
+
+	// 필터 중에는 점수 내림차순. 동점이면 현재 정렬 순서를 유지한다.
+	if active {
+		sort.SliceStable(rows, func(i, j int) bool { return rows[i].score > rows[j].score })
+	}
+
+	fp.entries = make([]FileEntry, len(rows))
+	fp.matches = make([]fpMatch, len(rows))
+	for i, r := range rows {
+		fp.entries[i] = r.ent
+		fp.matches[i] = r.m
+	}
+}
+
+// filterActive 는 유효한 필터 쿼리가 적용 중인지 알려준다.
+func (fp *FilePicker) filterActive() bool {
+	return strings.TrimSpace(fp.filterInput.text()) != "" && !fp.filterErr
 }
 
 func (fp *FilePicker) toggleSort(col fpSortCol) {
@@ -804,34 +1177,7 @@ func (fp *FilePicker) refreshDirKeepState() bool {
 		return false
 	}
 	fp.sortEntries()
-
-	query := strings.ToLower(strings.TrimSpace(fp.filterInput.text()))
-	fp.entries = fp.entries[:0]
-	fp.dirCount = 0
-	fp.fileCount = 0
-	fp.totalFileBytes = 0
-
-	for _, ent := range fp.allEntries {
-		if ent.IsParent {
-			if query == "" {
-				fp.entries = append(fp.entries, ent)
-			}
-			continue
-		}
-		if !fp.showHidden && ent.IsHidden {
-			continue
-		}
-		if query != "" && !strings.Contains(strings.ToLower(ent.Name), query) {
-			continue
-		}
-		fp.entries = append(fp.entries, ent)
-		if ent.IsDir {
-			fp.dirCount++
-		} else {
-			fp.fileCount++
-			fp.totalFileBytes += ent.Size
-		}
-	}
+	fp.rebuildVisible()
 
 	found := false
 	if curName != "" {
@@ -932,33 +1278,7 @@ func (fp *FilePicker) goForward(e *Editor) {
 }
 
 func (fp *FilePicker) applyFilter(preferName string) {
-	query := strings.ToLower(strings.TrimSpace(fp.filterInput.text()))
-	fp.entries = fp.entries[:0]
-	fp.dirCount = 0
-	fp.fileCount = 0
-	fp.totalFileBytes = 0
-
-	for _, ent := range fp.allEntries {
-		if ent.IsParent {
-			if query == "" {
-				fp.entries = append(fp.entries, ent)
-			}
-			continue
-		}
-		if !fp.showHidden && ent.IsHidden {
-			continue
-		}
-		if query != "" && !strings.Contains(strings.ToLower(ent.Name), query) {
-			continue
-		}
-		fp.entries = append(fp.entries, ent)
-		if ent.IsDir {
-			fp.dirCount++
-		} else {
-			fp.fileCount++
-			fp.totalFileBytes += ent.Size
-		}
-	}
+	fp.rebuildVisible()
 
 	fp.cursor = 0
 	fp.scrollOff = 0
@@ -1129,6 +1449,36 @@ func (e *Editor) defaultPickerStartDir() string {
 	return string(filepath.Separator)
 }
 
+func (fp *FilePicker) prefs() fpPrefs {
+	return fpPrefs{
+		sortCol:     fp.sortCol,
+		sortAsc:     fp.sortAsc,
+		showHidden:  fp.showHidden,
+		filterCase:  fp.filterCase,
+		filterRegex: fp.filterRegex,
+	}
+}
+
+func (fp *FilePicker) applyPrefs(p fpPrefs) {
+	fp.sortCol = p.sortCol
+	fp.sortAsc = p.sortAsc
+	fp.showHidden = p.showHidden
+	fp.filterCase = p.filterCase
+	fp.filterRegex = p.filterRegex
+	fp.sortEntries()
+	fp.applyFilter("")
+}
+
+// finishFilePicker 는 피커가 닫힐 때(취소·확정 모두)의 공통 정리를 한다:
+// 표시 설정 기억, 디렉토리 감시 해제, 전체 화면 갱신.
+func (e *Editor) finishFilePicker(fp *FilePicker) {
+	p := fp.prefs()
+	e.pickerPrefs = &p
+	e.filePicker = nil
+	e.unwatchPickerDir()
+	e.needsFullRefresh = true
+}
+
 func (e *Editor) openFilePickerModal(mode FilePickerMode, startDir, defaultName string, readOnly bool, onSelect func(string), onCancel func()) {
 	e.paletteActive = false
 	e.ctxMenuActive = false
@@ -1141,6 +1491,9 @@ func (e *Editor) openFilePickerModal(mode FilePickerMode, startDir, defaultName 
 		startDir = e.defaultPickerStartDir()
 	}
 	fp := newFilePicker(mode, startDir, defaultName, readOnly, onSelect, onCancel)
+	if e.pickerPrefs != nil {
+		fp.applyPrefs(*e.pickerPrefs)
+	}
 	e.lastPickerDir = fp.currentDir
 	e.filePicker = fp
 	e.watchPickerDir(fp.currentDir)
@@ -1152,9 +1505,7 @@ func (e *Editor) closeFilePicker(cancelled bool) {
 		return
 	}
 	fp := e.filePicker
-	e.filePicker = nil
-	e.unwatchPickerDir()
-	e.needsFullRefresh = true
+	e.finishFilePicker(fp)
 	if cancelled && fp.onCancel != nil {
 		fp.onCancel()
 	}
@@ -1192,9 +1543,7 @@ func (e *Editor) confirmFilePickerSelection(fp *FilePicker, targetPath string) {
 		}
 		e.lastPickerDir = filepath.Dir(targetPath)
 		onSel := fp.onSelect
-		e.filePicker = nil
-		e.unwatchPickerDir()
-		e.needsFullRefresh = true
+		e.finishFilePicker(fp)
 		if onSel != nil {
 			onSel(targetPath)
 		}
@@ -1218,9 +1567,7 @@ func (e *Editor) confirmFilePickerSelection(fp *FilePicker, targetPath string) {
 			false,
 			func() {
 				e.lastPickerDir = filepath.Dir(targetPath)
-				e.filePicker = nil
-				e.unwatchPickerDir()
-				e.needsFullRefresh = true
+				e.finishFilePicker(fp)
 				if onSel != nil {
 					onSel(targetPath)
 				}
@@ -1240,9 +1587,7 @@ func (e *Editor) confirmFilePickerSelection(fp *FilePicker, targetPath string) {
 
 	e.lastPickerDir = parentDir
 	onSel := fp.onSelect
-	e.filePicker = nil
-	e.unwatchPickerDir()
-	e.needsFullRefresh = true
+	e.finishFilePicker(fp)
 	if onSel != nil {
 		onSel(targetPath)
 	}
@@ -1363,58 +1708,162 @@ func (e *Editor) createNewDirInPicker(fp *FilePicker) {
 	e.needsFullRefresh = true
 }
 
-func (fp *FilePicker) autocompletePath() {
+// fpCand 는 경로 자동완성 후보 하나다.
+type fpCand struct {
+	name  string
+	isDir bool
+}
+
+const fpComplMaxRows = 8
+
+// pathCompletions 는 경로 입력값(raw)의 완성 후보를 찾는다.
+// base 는 후보 앞에 붙일 디렉토리(입력한 형태 유지), prefix 는 입력 중인 마지막 이름이다.
+// 상대 경로는 현재 폴더 기준으로 읽는다. 대소문자를 구분해 하나도 없으면 무시하고 다시 찾는다.
+// 닷파일은 prefix 가 '.' 으로 시작할 때만 후보에 넣는다 (bash 규칙).
+func (fp *FilePicker) pathCompletions(raw string) (base, prefix string, cands []fpCand) {
+	expanded := expandHomePath(raw)
+	if strings.HasSuffix(raw, "/") || strings.HasSuffix(raw, string(filepath.Separator)) {
+		base = expanded
+	} else {
+		base = filepath.Dir(expanded)
+		prefix = filepath.Base(expanded)
+	}
+	readDir := base
+	if !filepath.IsAbs(readDir) {
+		readDir = filepath.Join(fp.currentDir, readDir)
+	}
+	entries, err := os.ReadDir(readDir)
+	if err != nil {
+		return base, prefix, nil
+	}
+	lowerPrefix := strings.ToLower(prefix)
+	// 💡 숨김 항목은 피커가 숨김 파일을 보여 줄 때, 또는 입력이 '.' 으로 시작할 때(bash 규칙)만 후보에 넣는다.
+	showDot := fp.showHidden || strings.HasPrefix(prefix, ".")
+	for _, fold := range []bool{false, true} {
+		for _, de := range entries {
+			name := de.Name()
+			if strings.HasPrefix(name, ".") && !showDot {
+				continue
+			}
+			if fold {
+				if !strings.HasPrefix(strings.ToLower(name), lowerPrefix) {
+					continue
+				}
+			} else if !strings.HasPrefix(name, prefix) {
+				continue
+			}
+			isDir := de.IsDir()
+			if de.Type()&os.ModeSymlink != 0 {
+				if st, err := os.Stat(filepath.Join(readDir, name)); err == nil {
+					isDir = st.IsDir()
+				}
+			}
+			cands = append(cands, fpCand{name: name, isDir: isDir})
+		}
+		if len(cands) > 0 {
+			break
+		}
+	}
+	sort.Slice(cands, func(i, j int) bool { return naturalCompare(cands[i].name, cands[j].name) < 0 })
+	return base, prefix, cands
+}
+
+func joinCompletion(base string, c fpCand) string {
+	p := filepath.Join(base, c.name)
+	if c.isDir {
+		p += string(filepath.Separator)
+	}
+	return p
+}
+
+// autocompletePath 는 zsh 의 menu-complete 처럼 동작한다.
+// 후보가 하나면 바로 완성하고, 여럿이면 공통 접두사까지 채운다. 더 채울 게 없으면 후보 팝업을 열고,
+// 팝업이 열린 뒤의 Tab / Shift+Tab 은 후보를 차례로 입력창에 채운다.
+func (fp *FilePicker) autocompletePath(backward bool) {
+	if fp.complOpen && len(fp.complCands) > 0 {
+		fp.moveCompletion(backward)
+		return
+	}
 	raw := fp.pathInput.text()
 	if raw == "" {
 		return
 	}
-	expanded := expandHomePath(raw)
-	dir := filepath.Dir(expanded)
-	prefix := filepath.Base(expanded)
-	if strings.HasSuffix(raw, string(filepath.Separator)) || strings.HasSuffix(raw, "/") {
-		dir = expanded
-		prefix = ""
-	}
-	entries, err := os.ReadDir(dir)
-	if err != nil {
+	base, prefix, cands := fp.pathCompletions(raw)
+	if len(cands) == 0 {
 		return
 	}
-	var matches []string
-	var isDirMatch []bool
-	for _, de := range entries {
-		name := de.Name()
-		if strings.HasPrefix(name, prefix) {
-			matches = append(matches, name)
-			isDir := de.IsDir()
-			if de.Type()&os.ModeSymlink != 0 {
-				if st, err := os.Stat(filepath.Join(dir, name)); err == nil {
-					isDir = st.IsDir()
-				}
-			}
-			isDirMatch = append(isDirMatch, isDir)
-		}
-	}
-	if len(matches) == 0 {
+	if len(cands) == 1 {
+		fp.pathInput.set(joinCompletion(base, cands[0]))
 		return
 	}
-	if len(matches) == 1 {
-		completed := filepath.Join(dir, matches[0])
-		if isDirMatch[0] {
-			completed += string(filepath.Separator)
-		}
-		fp.pathInput.set(completed)
-		return
-	}
-	lcp := matches[0]
-	for _, m := range matches[1:] {
+	lcp := cands[0].name
+	for _, c := range cands[1:] {
 		i := 0
-		for i < len(lcp) && i < len(m) && lcp[i] == m[i] {
+		for i < len(lcp) && i < len(c.name) && lcp[i] == c.name[i] {
 			i++
 		}
 		lcp = lcp[:i]
 	}
 	if len(lcp) > len(prefix) {
-		fp.pathInput.set(filepath.Join(dir, lcp))
+		fp.pathInput.set(filepath.Join(base, lcp))
+		return
+	}
+	fp.complBase = base
+	fp.complCands = cands
+	fp.complIdx = -1
+	fp.complScroll = 0
+	fp.complOpen = true
+}
+
+// moveCompletion 은 열린 후보 팝업에서 선택을 한 칸 옮기고 입력창을 그 후보로 채운다 (순환).
+func (fp *FilePicker) moveCompletion(backward bool) {
+	n := len(fp.complCands)
+	if n == 0 {
+		return
+	}
+	switch {
+	case fp.complIdx < 0 && backward:
+		fp.complIdx = n - 1
+	case fp.complIdx < 0:
+		fp.complIdx = 0
+	case backward:
+		fp.complIdx = (fp.complIdx - 1 + n) % n
+	default:
+		fp.complIdx = (fp.complIdx + 1) % n
+	}
+	fp.pathInput.set(joinCompletion(fp.complBase, fp.complCands[fp.complIdx]))
+	rows := fp.complRows
+	if rows <= 0 {
+		rows = fpComplMaxRows
+	}
+	if fp.complIdx < fp.complScroll {
+		fp.complScroll = fp.complIdx
+	} else if fp.complIdx >= fp.complScroll+rows {
+		fp.complScroll = fp.complIdx - rows + 1
+	}
+}
+
+func (fp *FilePicker) closeCompletion() {
+	fp.complOpen = false
+	fp.complCands = nil
+	fp.complIdx = -1
+	fp.complScroll = 0
+}
+
+func (fp *FilePicker) clampComplScroll() {
+	rows := fp.complRows
+	if rows <= 0 {
+		rows = fpComplMaxRows
+	}
+	maxOff := len(fp.complCands) - rows
+	if maxOff < 0 {
+		maxOff = 0
+	}
+	if fp.complScroll > maxOff {
+		fp.complScroll = maxOff
+	}
+	if fp.complScroll < 0 {
+		fp.complScroll = 0
 	}
 }
 
@@ -1606,6 +2055,28 @@ func (e *Editor) fpActionFilter() {
 	}
 }
 
+// setFilterOption 은 필터 토글 하나를 바꾸고 현재 항목을 최대한 유지하며 다시 필터링한다.
+func (fp *FilePicker) setFilterOption(flag *bool) {
+	curName := ""
+	if fp.cursor >= 0 && fp.cursor < len(fp.entries) {
+		curName = fp.entries[fp.cursor].Name
+	}
+	*flag = !*flag
+	fp.applyFilter(curName)
+}
+
+func (e *Editor) fpActionFilterCase() {
+	if fp := e.filePicker; fp != nil {
+		fp.setFilterOption(&fp.filterCase)
+	}
+}
+
+func (e *Editor) fpActionFilterRegex() {
+	if fp := e.filePicker; fp != nil {
+		fp.setFilterOption(&fp.filterRegex)
+	}
+}
+
 func (e *Editor) fpActionNewDir() {
 	fp := e.filePicker
 	if fp == nil {
@@ -1629,8 +2100,17 @@ func (e *Editor) handleFilePickerKey(ev *tcell.EventKey) bool {
 	k := ev.Key()
 	fp.errorMsg = ""
 
+	// 경로 입력을 벗어났으면 자동완성 팝업은 닫는다.
+	if fp.focus != fpFocusPath && fp.complOpen {
+		fp.closeCompletion()
+	}
+
 	// 0. Esc 는 예약 키로 항상 취소/복귀 동작
 	if k == tcell.KeyEscape {
+		if fp.complOpen {
+			fp.closeCompletion()
+			return true
+		}
 		if fp.focus == fpFocusPath || fp.focus == fpFocusNewDir {
 			fp.focus = fp.prevFocus
 			if fp.focus == fpFocusPath || fp.focus == fpFocusNewDir {
@@ -1650,23 +2130,33 @@ func (e *Editor) handleFilePickerKey(ev *tcell.EventKey) bool {
 	// 1. 사용자 설정으로 리매핑 가능한 파일 피커 전용 단축키 (fpBindings)
 	evChord := chordFromEvent(ev)
 	if act := e.fpBindings[evChord]; act != nil {
+		fp.closeCompletion()
 		act.Fn(e, nil)
 		return true
 	}
 
 	if k == tcell.KeyCtrlV {
+		fp.closeCompletion()
 		fp.pasteText(globalClipboard.ReadSync())
 		return true
 	}
 
-	// 2. 경로 직접 입력 모드
+	// 2. 경로 직접 입력 모드 (Tab: 자동완성, 후보 팝업이 열려 있으면 ↑/↓/Tab/Shift+Tab 으로 고르기)
 	if fp.focus == fpFocusPath {
-		switch k {
-		case tcell.KeyEnter:
+		switch {
+		case k == tcell.KeyEnter:
+			fp.closeCompletion()
 			e.submitPathInput(fp)
-		case tcell.KeyTab:
-			fp.autocompletePath()
+		case k == tcell.KeyTab:
+			fp.autocompletePath(false)
+		case k == tcell.KeyBacktab:
+			fp.autocompletePath(true)
+		case fp.complOpen && k == tcell.KeyDown:
+			fp.moveCompletion(false)
+		case fp.complOpen && k == tcell.KeyUp:
+			fp.moveCompletion(true)
 		default:
+			fp.closeCompletion()
 			fp.pathInput.handleKey(ev)
 		}
 		return true
@@ -1912,22 +2402,59 @@ func (fp *FilePicker) syncFilenamePreview() {
 
 // --- [ 마우스 이벤트 처리 (커맨드 팔레트 방식 스크롤 + Dolphin 2패널) ] ---
 
-func (fp *FilePicker) scrollFromTrackY(my int) {
-	vis := fp.visibleListRows()
-	maxOff := len(fp.entries) - vis
-	if maxOff <= 0 || vis <= 1 {
-		fp.scrollOff = 0
-		return
+// fpScrollThumb 는 스크롤바 썸의 시작 행과 높이를 계산한다 (목록·Places·자동완성 팝업 공용).
+func fpScrollThumb(vis, total, off int) (start, h int) {
+	if vis <= 0 || total <= 0 {
+		return 0, 0
 	}
-	rel := my - fp.listY1
+	h = vis * vis / total
+	if h < 1 {
+		h = 1
+	}
+	if h > vis {
+		h = vis
+	}
+	if maxOff := total - vis; maxOff > 0 {
+		start = off * (vis - h) / maxOff
+	}
+	return start, h
+}
+
+// drawFpScrollbar 는 x 열의 y1 부터 vis 행에 스크롤바 트랙(│)과 썸(█)을 그린다.
+func drawFpScrollbar(setCell func(int, int, rune, []rune, tcell.Style), x, y1, vis, total, off int, trackSt, thumbSt tcell.Style) {
+	start, h := fpScrollThumb(vis, total, off)
+	for row := 0; row < vis; row++ {
+		if row >= start && row < start+h {
+			setCell(x, y1+row, '█', nil, thumbSt)
+		} else {
+			setCell(x, y1+row, '│', nil, trackSt)
+		}
+	}
+}
+
+// fpOffsetFromTrack 는 트랙의 rel 번째 행을 클릭/드래그했을 때의 스크롤 오프셋을 돌려준다.
+func fpOffsetFromTrack(rel, vis, total int) int {
+	maxOff := total - vis
+	if maxOff <= 0 || vis <= 1 {
+		return 0
+	}
 	if rel < 0 {
 		rel = 0
 	}
 	if rel >= vis {
 		rel = vis - 1
 	}
-	fp.scrollOff = rel * maxOff / (vis - 1)
+	return rel * maxOff / (vis - 1)
+}
+
+func (fp *FilePicker) scrollFromTrackY(my int) {
+	fp.scrollOff = fpOffsetFromTrack(my-fp.listY1, fp.visibleListRows(), len(fp.entries))
 	fp.clampScroll()
+}
+
+func (fp *FilePicker) scrollPlacesFromTrackY(my int) {
+	fp.placesScrollOff = fpOffsetFromTrack(my-fp.listY1, fp.visibleListRows(), len(fp.places))
+	fp.clampPlacesScroll()
 }
 
 func (e *Editor) handleFilePickerMouse(mx, my int, buttons tcell.ButtonMask, isNewPress, isDrag, isWheel, mouseMoved bool, clickCount *int) bool {
@@ -1938,8 +2465,20 @@ func (e *Editor) handleFilePickerMouse(mx, my int, buttons tcell.ButtonMask, isN
 
 	inBox := mx >= fp.boxX && mx < fp.boxX+fp.boxW && my >= fp.boxY && my < fp.boxY+fp.boxH
 
+	inCompl := fp.complOpen && fp.complRows > 0 && mx >= fp.complBox.X1 && mx <= fp.complBox.X2 &&
+		my >= fp.complBox.Y && my < fp.complBox.Y+fp.complRows
+
 	// 1. 휠 스크롤 (커맨드 팔레트와 동일: 3줄 단위 이동 + 범위 클램핑만 수행)
 	if isWheel {
+		if inCompl {
+			if buttons&tcell.WheelUp != 0 {
+				fp.complScroll -= 3
+			} else if buttons&tcell.WheelDown != 0 {
+				fp.complScroll += 3
+			}
+			fp.clampComplScroll()
+			return true
+		}
 		if inBox {
 			inPlaces := fp.showPlaces && mx >= fp.placesX1 && mx <= fp.placesX2 && my >= fp.listY1 && my <= fp.listY2
 			if inPlaces {
@@ -1962,12 +2501,16 @@ func (e *Editor) handleFilePickerMouse(mx, my int, buttons tcell.ButtonMask, isN
 	}
 
 	// 2. 스크롤바 드래그 처리
-	if isDrag && fp.draggingScrollbar {
-		fp.scrollFromTrackY(my)
+	if isDrag && fp.dragTarget != fpDragNone {
+		if fp.dragTarget == fpDragPlaces {
+			fp.scrollPlacesFromTrackY(my)
+		} else {
+			fp.scrollFromTrackY(my)
+		}
 		return true
 	}
 	if !isDrag && !isNewPress {
-		fp.draggingScrollbar = false
+		fp.dragTarget = fpDragNone
 	}
 
 	// 3. 마우스 호버 하이라이트 (선택이나 Save As 파일명은 건드리지 않음)
@@ -1977,10 +2520,10 @@ func (e *Editor) handleFilePickerMouse(mx, my int, buttons tcell.ButtonMask, isN
 		if my >= fp.listY1 && my <= fp.listY2 {
 			if fp.showPlaces && mx >= fp.placesX1 && mx <= fp.placesX2 {
 				idx := fp.placesScrollOff + (my - fp.listY1)
-				if idx >= 0 && idx < len(fp.places) {
+				if mx != fp.placesScrollbarX && idx >= 0 && idx < len(fp.places) {
 					fp.hoverPlaceIdx = idx
 				}
-			} else if mx >= fp.listX1 && mx <= fp.listX2 {
+			} else if mx >= fp.listX1 && mx <= fp.listX2 && mx != fp.scrollbarX {
 				idx := fp.scrollOff + (my - fp.listY1)
 				if idx >= 0 && idx < len(fp.entries) {
 					fp.hoverListIdx = idx
@@ -1991,6 +2534,20 @@ func (e *Editor) handleFilePickerMouse(mx, my int, buttons tcell.ButtonMask, isN
 
 	if !isNewPress {
 		return true
+	}
+
+	// 자동완성 후보 클릭 -> 그 후보로 채우고 바로 이동/열기. 다른 곳을 누르면 팝업만 닫는다.
+	if inCompl {
+		idx := fp.complScroll + (my - fp.complBox.Y)
+		if idx >= 0 && idx < len(fp.complCands) {
+			fp.pathInput.set(joinCompletion(fp.complBase, fp.complCands[idx]))
+			fp.closeCompletion()
+			e.submitPathInput(fp)
+		}
+		return true
+	}
+	if fp.complOpen {
+		fp.closeCompletion()
 	}
 
 	// 모달 바깥 클릭 -> 취소
@@ -2093,12 +2650,37 @@ func (e *Editor) handleFilePickerMouse(mx, my int, buttons tcell.ButtonMask, isN
 
 	// 9. 스크롤바 트랙 클릭
 	if fp.scrollbarX >= 0 && mx == fp.scrollbarX && my >= fp.listY1 && my <= fp.listY2 {
-		fp.draggingScrollbar = true
+		fp.dragTarget = fpDragList
 		fp.scrollFromTrackY(my)
 		return true
 	}
 
-	// 10. 필터 입력창 클릭
+	// 9-1. Places 스크롤 화살표 ▲ / ▼ 및 트랙 클릭·드래그 (목록과 동일한 동작)
+	if fp.placesUpBtn.hit(mx, my) {
+		fp.placesScrollOff -= pageStep
+		fp.clampPlacesScroll()
+		return true
+	}
+	if fp.placesDownBtn.hit(mx, my) {
+		fp.placesScrollOff += pageStep
+		fp.clampPlacesScroll()
+		return true
+	}
+	if fp.showPlaces && fp.placesScrollbarX >= 0 && mx == fp.placesScrollbarX && my >= fp.listY1 && my <= fp.listY2 {
+		fp.dragTarget = fpDragPlaces
+		fp.scrollPlacesFromTrackY(my)
+		return true
+	}
+
+	// 10. 필터 토글 ([Aa] [.*]) 및 입력창 클릭
+	if fp.caseBtn.hit(mx, my) {
+		fp.setFilterOption(&fp.filterCase)
+		return true
+	}
+	if fp.regexBtn.hit(mx, my) {
+		fp.setFilterOption(&fp.filterRegex)
+		return true
+	}
 	if fp.filterBox.hit(mx, my) {
 		fp.focus = fpFocusFilter
 		fp.filterInput.clickAt(mx, fp.filterBox.X1, fp.filterBox.X2-fp.filterBox.X1+1)
@@ -2178,6 +2760,32 @@ func clearDoubleWidthLeftEdge(s tcell.Screen, setCell func(int, int, rune, []run
 	}
 }
 
+// drawHighlightedText 는 drawTextAt 과 같되, 룬 인덱스가 pos 에 있고 limit 미만인 글자를 hlStyle 로 그린다.
+func drawHighlightedText(setCell func(int, int, rune, []rune, tcell.Style), x, y, maxX int, text string, pos []int, limit int, style, hlStyle tcell.Style) int {
+	hl := make([]bool, limit)
+	for _, p := range pos {
+		if p >= 0 && p < limit {
+			hl[p] = true
+		}
+	}
+	cx := x
+	i := 0
+	for _, r := range text {
+		rw := runewidth.RuneWidth(r)
+		if cx+rw > maxX {
+			break
+		}
+		st := style
+		if i < limit && hl[i] {
+			st = hlStyle
+		}
+		setCell(cx, y, r, nil, st)
+		cx += rw
+		i++
+	}
+	return cx
+}
+
 func drawTextAt(setCell func(int, int, rune, []rune, tcell.Style), x, y, maxX int, text string, style tcell.Style) int {
 	cx := x
 	for _, r := range text {
@@ -2192,6 +2800,7 @@ func drawTextAt(setCell func(int, int, rune, []rune, tcell.Style), x, y, maxX in
 }
 
 func (e *Editor) drawFilePicker(s tcell.Screen, w, h int) {
+	useColorScheme(s.Colors())
 	fp := e.filePicker
 	if fp == nil {
 		return
@@ -2200,7 +2809,7 @@ func (e *Editor) drawFilePicker(s tcell.Screen, w, h int) {
 
 	setCell := func(x, y int, r rune, comb []rune, style tcell.Style) {
 		if x >= 0 && x < w && y >= 0 && y < h {
-			s.SetContent(x, y, r, comb, style)
+			s.SetContent(x, y, r, comb, readable(style))
 		}
 	}
 
@@ -2264,34 +2873,39 @@ func (e *Editor) drawFilePicker(s tcell.Screen, w, h int) {
 	clearDoubleWidthLeftEdge(s, setCell, boxX, boxY, boxH, w, h)
 
 	// 스타일 정의 (포커스된 영역과 비포커스 영역의 색상을 뚜렷하게 구분)
-	borderStyle := tcell.StyleDefault.Background(tcell.ColorDarkBlue).Foreground(tcell.ColorWhite)
-	activeDividerStyle := tcell.StyleDefault.Background(tcell.ColorDarkBlue).Foreground(tcell.ColorAqua).Bold(true)
-	titleStyle := borderStyle.Bold(true)
-	bgStyle := tcell.StyleDefault.Background(tcell.ColorBlack).Foreground(tcell.ColorWhite)
-	sidebarBgStyle := tcell.StyleDefault.Background(tcell.ColorBlack).Foreground(tcell.ColorSilver)
-	headerStyle := tcell.StyleDefault.Background(tcell.ColorNavy).Foreground(tcell.ColorSilver)
-	headerSortStyle := tcell.StyleDefault.Background(tcell.ColorNavy).Foreground(tcell.ColorYellow).Bold(true)
-	activeHeaderStyle := tcell.StyleDefault.Background(tcell.ColorDarkCyan).Foreground(tcell.ColorWhite).Bold(true)
-	activeHeaderSortStyle := tcell.StyleDefault.Background(tcell.ColorDarkCyan).Foreground(tcell.ColorYellow).Bold(true)
-	activeLabelStyle := tcell.StyleDefault.Background(tcell.ColorBlack).Foreground(tcell.ColorAqua).Bold(true)
-	dimStyle := tcell.StyleDefault.Background(tcell.ColorBlack).Foreground(tcell.ColorGray)
-	dirStyle := tcell.StyleDefault.Background(tcell.ColorBlack).Foreground(tcell.ColorAqua).Bold(true)
-	hiddenDirStyle := tcell.StyleDefault.Background(tcell.ColorBlack).Foreground(tcell.ColorTeal).Bold(true)
-	hiddenFileStyle := tcell.StyleDefault.Background(tcell.ColorBlack).Foreground(tcell.ColorYellow)
-	symlinkStyle := tcell.StyleDefault.Background(tcell.ColorBlack).Foreground(tcell.ColorFuchsia)
-	selectedStyle := tcell.StyleDefault.Background(tcell.ColorWhite).Foreground(tcell.ColorBlack).Bold(true)
-	selectedUnfocused := tcell.StyleDefault.Background(tcell.ColorDarkGray).Foreground(tcell.ColorWhite).Bold(true)
-	hoverStyle := tcell.StyleDefault.Background(tcell.ColorDarkSlateGray).Foreground(tcell.ColorWhite)
-	activePlaceStyle := tcell.StyleDefault.Background(tcell.ColorDarkBlue).Foreground(tcell.ColorWhite).Bold(true)
-	inputStyle := tcell.StyleDefault.Background(tcell.ColorNavy).Foreground(tcell.ColorSilver)
-	inputFocusStyle := tcell.StyleDefault.Background(tcell.ColorDarkCyan).Foreground(tcell.ColorWhite).Bold(true)
-	arrowStyle := tcell.StyleDefault.Background(tcell.ColorDarkCyan).Foreground(tcell.ColorYellow).Bold(true)
-	btnStyle := tcell.StyleDefault.Background(tcell.ColorDarkSlateGray).Foreground(tcell.ColorWhite)
-	btnDimStyle := tcell.StyleDefault.Background(tcell.ColorBlack).Foreground(tcell.ColorGray)
-	primaryBtnStyle := tcell.StyleDefault.Background(tcell.ColorDarkGreen).Foreground(tcell.ColorWhite).Bold(true)
-	crumbStyle := tcell.StyleDefault.Background(tcell.ColorBlack).Foreground(tcell.ColorLightCyan)
-	crumbSepStyle := tcell.StyleDefault.Background(tcell.ColorBlack).Foreground(tcell.ColorGray)
-	errStyle := tcell.StyleDefault.Background(tcell.ColorRed).Foreground(tcell.ColorWhite).Bold(true)
+	on := func(bg, fg tcell.Color) tcell.Style {
+		return tcell.StyleDefault.Background(bg).Foreground(fg)
+	}
+	borderStyle := on(clr.FrameBg, clr.Border)
+	activeDividerStyle := on(clr.FrameBg, clr.Dir).Bold(true)
+	titleStyle := on(clr.FrameBg, clr.Bright).Bold(true)
+	bgStyle := on(clr.ListBg, clr.Text)
+	sidebarBgStyle := on(clr.SideBg, clr.Text)
+	headerStyle := on(clr.HeadBg, clr.Text)
+	headerSortStyle := on(clr.HeadBg, clr.Accent).Bold(true)
+	activeHeaderStyle := on(clr.FocusBg, clr.FocusFg).Bold(true)
+	activeHeaderSortStyle := on(clr.FocusBg, clr.FocusAccent).Bold(true)
+	activeLabelStyle := on(clr.ListBg, clr.Dir).Bold(true)
+	dimStyle := on(clr.ListBg, clr.Dim)
+	dirStyle := on(clr.ListBg, clr.Dir).Bold(true)
+	hiddenDirStyle := on(clr.ListBg, clr.HidDir).Bold(true)
+	hiddenFileStyle := on(clr.ListBg, clr.Hidden)
+	symlinkStyle := on(clr.ListBg, clr.Link)
+	selectedStyle := on(clr.SelectBg, clr.SelectFg).Bold(true)
+	selectedUnfocused := on(clr.HeadBg, clr.Bright).Bold(true)
+	hoverStyle := on(clr.InputBg, clr.Bright)
+	activePlaceStyle := on(clr.FocusBg, clr.FocusFg).Bold(true)
+	inputStyle := on(clr.InputBg, clr.Text)
+	inputFocusStyle := on(clr.FocusBg, clr.FocusFg).Bold(true)
+	arrowStyle := on(clr.FocusBg, clr.FocusAccent).Bold(true)
+	btnStyle := on(clr.BtnBg, clr.BtnFg)
+	btnDimStyle := on(clr.ListBg, clr.Dim)
+	primaryBtnStyle := on(clr.PrimaryBg, clr.Bright).Bold(true)
+	crumbStyle := on(clr.ListBg, clr.Dir)
+	crumbSepStyle := on(clr.ListBg, clr.Dim)
+	errStyle := on(clr.ErrBg, clr.Bright).Bold(true)
+	toggleOnStyle := on(clr.ToggleBg, clr.ToggleFg).Bold(true)
+	scrollThumbStyle := on(clr.ListBg, clr.Dir)
 
 	// 1. 배경 및 외곽 테두리
 	for y := 0; y < boxH; y++ {
@@ -2576,19 +3190,33 @@ func (e *Editor) drawFilePicker(s tcell.Screen, w, h int) {
 	fp.scrollDownBtn = fpRect{X1: 1, X2: 0, Y: -1}
 	if fp.scrollOff > 0 {
 		ax := fp.listX2
-		setCell(ax, hdrY, '▲', nil, listHdrBase.Foreground(tcell.ColorYellow).Bold(true))
+		setCell(ax, hdrY, '▲', nil, listHdrBase.Foreground(clr.Accent).Bold(true))
 		fp.scrollUpBtn = fpRect{X1: ax - 1, X2: ax, Y: hdrY}
 	}
 	if fp.scrollOff+visRows < len(fp.entries) {
 		ax := fp.listX2
-		setCell(ax, sepBotY, '▼', nil, borderStyle.Foreground(tcell.ColorYellow).Bold(true))
+		setCell(ax, sepBotY, '▼', nil, borderStyle.Foreground(clr.Accent).Bold(true))
 		fp.scrollDownBtn = fpRect{X1: ax - 1, X2: ax, Y: sepBotY}
 	}
 
-	// 5. 좌측 위치(Places) 사이드바 렌더링
+	// 5. 좌측 위치(Places) 사이드바 렌더링 (+ 목록과 같은 스크롤바·▲/▼ 화살표)
+	fp.placesScrollbarX = -1
+	fp.placesUpBtn = fpRect{X1: 1, X2: 0, Y: -1}
+	fp.placesDownBtn = fpRect{X1: 1, X2: 0, Y: -1}
 	if fp.showPlaces {
 		cleanCur := filepath.Clean(fp.currentDir)
-		placesW := fp.placesX2 - fp.placesX1 + 1
+		rowX2 := fp.placesX2
+		if len(fp.places) > visRows {
+			fp.placesScrollbarX = fp.placesX2
+			rowX2 = fp.placesX2 - 1
+		}
+		placesW := rowX2 - fp.placesX1 + 1
+		// 항목이 없는 행까지 사이드바 배경을 칠해 목록 영역과 구분한다.
+		for y := fp.listY1; y <= fp.listY2; y++ {
+			for x := fp.placesX1; x <= fp.placesX2; x++ {
+				setCell(x, y, ' ', nil, sidebarBgStyle)
+			}
+		}
 		for row := 0; row < visRows; row++ {
 			idx := fp.placesScrollOff + row
 			y := fp.listY1 + row
@@ -2608,12 +3236,29 @@ func (e *Editor) drawFilePicker(s tcell.Screen, w, h int) {
 			} else if isHover {
 				st = hoverStyle
 			}
-			for x := fp.placesX1; x <= fp.placesX2; x++ {
+			for x := fp.placesX1; x <= rowX2; x++ {
 				setCell(x, y, ' ', nil, st)
 			}
 			prefix := " "
 			lbl := truncateRightByWidth(prefix+strings.TrimSpace(pl.displayLabel()), placesW-1)
-			drawTextAt(setCell, fp.placesX1, y, fp.placesX2+1, lbl, st)
+			drawTextAt(setCell, fp.placesX1, y, rowX2+1, lbl, st)
+		}
+
+		if fp.placesScrollbarX >= 0 && visRows > 0 {
+			drawFpScrollbar(setCell, fp.placesScrollbarX, fp.listY1, visRows, len(fp.places), fp.placesScrollOff, dimStyle.Background(clr.SideBg), scrollThumbStyle.Background(clr.SideBg))
+			ax := fp.placesScrollbarX
+			if fp.placesScrollOff > 0 {
+				arrowHdr := headerStyle
+				if placesFocused {
+					arrowHdr = activeHeaderStyle
+				}
+				setCell(ax, hdrY, '▲', nil, arrowHdr.Foreground(clr.Accent).Bold(true))
+				fp.placesUpBtn = fpRect{X1: ax - 1, X2: ax, Y: hdrY}
+			}
+			if fp.placesScrollOff+visRows < len(fp.places) {
+				setCell(ax, sepBotY, '▼', nil, borderStyle.Foreground(clr.Accent).Bold(true))
+				fp.placesDownBtn = fpRect{X1: ax - 1, X2: ax, Y: sepBotY}
+			}
 		}
 	}
 
@@ -2655,6 +3300,10 @@ func (e *Editor) drawFilePicker(s tcell.Screen, w, h int) {
 			} else if ent.IsHidden {
 				rowStyle = hiddenFileStyle
 			}
+			var m fpMatch
+			if idx < len(fp.matches) {
+				m = fp.matches[idx]
+			}
 
 			for x := 0; x < contentW; x++ {
 				setCell(fp.listX1+x, y, ' ', nil, rowStyle)
@@ -2671,8 +3320,25 @@ func (e *Editor) drawFilePicker(s tcell.Screen, w, h int) {
 			if maxNameW < 4 {
 				maxNameW = 4
 			}
+			fullName := displayName
 			displayName = truncateRightByWidth(displayName, maxNameW)
-			drawTextAt(setCell, nameColX, y, sizeColX-1, prefix+displayName, rowStyle)
+			nx := drawTextAt(setCell, nameColX, y, sizeColX-1, prefix, rowStyle)
+			if m.hit && len(m.pos) > 0 {
+				// 잘린 이름("...")에서는 실제 이름 글자까지만 강조한다.
+				limit := len([]rune(ent.Name))
+				if displayName != fullName {
+					if kept := len([]rune(displayName)) - 3; kept < limit {
+						limit = kept
+					}
+				}
+				hlSt := rowStyle.Foreground(clr.Accent).Bold(true).Underline(true)
+				if isSelected {
+					hlSt = rowStyle.Foreground(clr.SelectAccent).Bold(true).Underline(true)
+				}
+				drawHighlightedText(setCell, nx, y, sizeColX-1, displayName, m.pos, limit, rowStyle, hlSt)
+			} else {
+				drawTextAt(setCell, nx, y, sizeColX-1, displayName, rowStyle)
+			}
 
 			var sizeText string
 			if ent.IsParent {
@@ -2710,36 +3376,21 @@ func (e *Editor) drawFilePicker(s tcell.Screen, w, h int) {
 
 	// 우측 스크롤바 트랙
 	if showScrollbar && visRows > 0 {
-		sbX := fp.scrollbarX
-		thumbH := visRows * visRows / len(fp.entries)
-		if thumbH < 1 {
-			thumbH = 1
-		}
-		maxOff := len(fp.entries) - visRows
-		thumbStart := 0
-		if maxOff > 0 {
-			thumbStart = fp.scrollOff * (visRows - thumbH) / maxOff
-		}
-		for row := 0; row < visRows; row++ {
-			ch := '│'
-			st := dimStyle
-			if row >= thumbStart && row < thumbStart+thumbH {
-				ch = '█'
-				st = tcell.StyleDefault.Background(tcell.ColorBlack).Foreground(tcell.ColorLightCyan)
-			}
-			setCell(sbX, fp.listY1+row, ch, nil, st)
-		}
+		drawFpScrollbar(setCell, fp.scrollbarX, fp.listY1, visRows, len(fp.entries), fp.scrollOff, dimStyle, scrollThumbStyle)
 	}
 
-	// 7. 하단 필터 바 + Dolphin 상태 요약 (row boxH-3)
+	// 7. 하단 필터 바 + 토글([Aa] [.*]) + Dolphin 상태 요약 (row boxH-3)
 	filterY := boxY + boxH - 3
-	summary := Tf("fp.summary.full", fp.dirCount+fp.fileCount, fp.dirCount, fp.fileCount, formatFileSize(fp.totalFileBytes))
-	summaryW := runewidth.StringWidth(summary)
-	maxSummaryW := boxW / 2
-	if summaryW > maxSummaryW {
-		summary = Tf("fp.summary.short", fp.dirCount+fp.fileCount, fp.dirCount, fp.fileCount)
-		summaryW = runewidth.StringWidth(summary)
+	var summary string
+	if fp.filterActive() {
+		summary = Tf("fp.summary.matches", fp.matchCount)
+	} else {
+		summary = Tf("fp.summary.full", fp.dirCount+fp.fileCount, fp.dirCount, fp.fileCount, formatFileSize(fp.totalFileBytes))
+		if runewidth.StringWidth(summary) > boxW/2 {
+			summary = Tf("fp.summary.short", fp.dirCount+fp.fileCount, fp.dirCount, fp.fileCount)
+		}
 	}
+	summaryW := runewidth.StringWidth(summary)
 	summaryX := boxX + boxW - 1 - summaryW
 	if summaryX < boxX+24 {
 		summaryX = boxX + boxW - 1
@@ -2754,7 +3405,28 @@ func (e *Editor) drawFilePicker(s tcell.Screen, w, h int) {
 		filterLblSt = activeLabelStyle
 	}
 	filterStart := drawTextAt(setCell, boxX+1, filterY, summaryX-1, filterPrefix, filterLblSt)
+
+	// 토글 버튼은 입력창 오른쪽에 붙는다. 공간이 모자라면 생략한다 (단축키로는 계속 동작).
+	type fpToggle struct {
+		label string
+		on    bool
+		rect  *fpRect
+	}
+	toggles := []fpToggle{
+		{"Aa", fp.filterCase, &fp.caseBtn},
+		{".*", fp.filterRegex, &fp.regexBtn},
+	}
+	togglesW := 0
+	for _, tg := range toggles {
+		togglesW += runewidth.StringWidth(tg.label) + 3 // " lbl " + 간격 1칸
+		*tg.rect = fpRect{X1: 1, X2: 0, Y: -1}
+	}
+	const minFilterW = 8
 	filterEnd := summaryX - 2
+	showToggles := filterEnd-togglesW-filterStart+1 >= minFilterW
+	if showToggles {
+		filterEnd -= togglesW
+	}
 	if filterEnd-filterStart > 32 {
 		filterEnd = filterStart + 32
 	}
@@ -2764,9 +3436,25 @@ func (e *Editor) drawFilePicker(s tcell.Screen, w, h int) {
 		if filterFocused {
 			st = inputFocusStyle
 		}
+		if fp.filterErr {
+			st = errStyle
+		}
 		cx := fp.filterInput.draw(setCell, filterStart, filterY, filterEnd-filterStart+1, st, arrowStyle, filterFocused)
 		if filterFocused {
 			fp.cursorX, fp.cursorY = cx, filterY
+		}
+	}
+	if showToggles {
+		tx := filterEnd + 2
+		for _, tg := range toggles {
+			st := btnStyle
+			if tg.on {
+				st = toggleOnStyle
+			}
+			lbl := " " + tg.label + " "
+			end := drawTextAt(setCell, tx, filterY, summaryX-1, lbl, st)
+			*tg.rect = fpRect{X1: tx, X2: end - 1, Y: filterY}
+			tx = end + 1
 		}
 	}
 
@@ -2829,6 +3517,8 @@ func (e *Editor) drawFilePicker(s tcell.Screen, w, h int) {
 			hint = T("fp.hint.path")
 		case fpFocusNewDir:
 			hint = T("fp.hint.new_dir")
+		case fpFocusFilter:
+			hint = e.buildFilePickerFilterHint()
 		default:
 			hint = e.buildFilePickerDefaultHint()
 		}
@@ -2838,6 +3528,70 @@ func (e *Editor) drawFilePicker(s tcell.Screen, w, h int) {
 			hx = boxX + 2
 		}
 		drawTextAt(setCell, hx, boxY+boxH-1, boxX+boxW-2, hint, borderStyle)
+	}
+
+	// 10. 경로 자동완성 후보 팝업 (경로 바 바로 아래, 다른 요소 위에 덮어 그림)
+	fp.complBox = fpRect{X1: 1, X2: 0, Y: -1}
+	fp.complRows = 0
+	if fp.complOpen && fp.focus == fpFocusPath && len(fp.complCands) > 0 {
+		popY := toolY + 1
+		rows := len(fp.complCands)
+		if rows > fpComplMaxRows {
+			rows = fpComplMaxRows
+		}
+		if maxRows := fp.listY2 - popY + 1; rows > maxRows {
+			rows = maxRows
+		}
+		if rows > 0 {
+			fp.complRows = rows
+			fp.clampComplScroll()
+			hasBar := len(fp.complCands) > rows
+			popW := 12
+			for _, c := range fp.complCands {
+				cw := runewidth.StringWidth(c.name) + 3 // 앞뒤 여백 + 폴더 '/'
+				if cw > popW {
+					popW = cw
+				}
+			}
+			if hasBar {
+				popW++
+			}
+			popX := fp.pathBox.X1
+			if maxW := boxX + boxW - 1 - popX; popW > maxW {
+				popW = maxW
+			}
+			textX2 := popX + popW - 1
+			if hasBar {
+				textX2--
+			}
+			popSt := on(clr.InputBg, clr.Bright)
+			popDirSt := popSt.Foreground(clr.Dir).Bold(true)
+			for row := 0; row < rows; row++ {
+				idx := fp.complScroll + row
+				y := popY + row
+				c := fp.complCands[idx]
+				st := popSt
+				if c.isDir {
+					st = popDirSt
+				}
+				if idx == fp.complIdx {
+					st = selectedStyle
+				}
+				for x := popX; x <= textX2; x++ {
+					setCell(x, y, ' ', nil, st)
+				}
+				label := c.name
+				if c.isDir {
+					label += "/"
+				}
+				label = truncateRightByWidth(label, textX2-popX)
+				drawTextAt(setCell, popX+1, y, textX2+1, label, st)
+			}
+			if hasBar {
+				drawFpScrollbar(setCell, popX+popW-1, popY, rows, len(fp.complCands), fp.complScroll, popSt.Foreground(clr.Dim), popSt.Foreground(clr.Dir))
+			}
+			fp.complBox = fpRect{X1: popX, X2: popX + popW - 1, Y: popY}
+		}
 	}
 }
 
@@ -2870,6 +3624,20 @@ func (e *Editor) buildFilePickerDefaultHint() string {
 	return " " + strings.Join(parts, "  ") + " "
 }
 
+// buildFilePickerFilterHint 는 필터 입력 중에 보여줄 힌트(토글 단축키)를 만든다.
+func (e *Editor) buildFilePickerFilterHint() string {
+	var parts []string
+	add := func(actionID, labelID string) {
+		if k := e.shortcutOf(actionID); k != "" {
+			parts = append(parts, k+":"+T(labelID))
+		}
+	}
+	add("fp_filter_case", "fp.hint.case_lbl")
+	add("fp_filter_regex", "fp.hint.regex_lbl")
+	parts = append(parts, "Esc:"+T("fp.hint.clear_lbl"))
+	return " " + strings.Join(parts, "  ") + " "
+}
+
 func buildPathCrumbs(dir string) []fpCrumb {
 	clean := filepath.Clean(dir)
 	var raw []fpCrumb
@@ -2890,6 +3658,7 @@ func buildPathCrumbs(dir string) []fpCrumb {
 }
 
 func (e *Editor) drawConfirmDialog(s tcell.Screen, w, h int) {
+	useColorScheme(s.Colors())
 	cd := e.confirmDialog
 	if cd == nil {
 		return
@@ -2897,7 +3666,7 @@ func (e *Editor) drawConfirmDialog(s tcell.Screen, w, h int) {
 
 	setCell := func(x, y int, r rune, comb []rune, style tcell.Style) {
 		if x >= 0 && x < w && y >= 0 && y < h {
-			s.SetContent(x, y, r, comb, style)
+			s.SetContent(x, y, r, comb, readable(style))
 		}
 	}
 
@@ -2956,10 +3725,10 @@ func (e *Editor) drawConfirmDialog(s tcell.Screen, w, h int) {
 
 	clearDoubleWidthLeftEdge(s, setCell, boxX, boxY, boxH, w, h)
 
-	borderStyle := tcell.StyleDefault.Background(tcell.ColorDarkRed).Foreground(tcell.ColorWhite).Bold(true)
-	bgStyle := tcell.StyleDefault.Background(tcell.ColorBlack).Foreground(tcell.ColorWhite)
-	btnStyle := tcell.StyleDefault.Background(tcell.ColorDarkSlateGray).Foreground(tcell.ColorWhite)
-	btnFocusStyle := tcell.StyleDefault.Background(tcell.ColorWhite).Foreground(tcell.ColorBlack).Bold(true)
+	borderStyle := tcell.StyleDefault.Background(clr.ErrBg).Foreground(clr.Bright).Bold(true)
+	bgStyle := tcell.StyleDefault.Background(clr.SideBg).Foreground(clr.Text)
+	btnStyle := tcell.StyleDefault.Background(clr.BtnBg).Foreground(clr.BtnFg)
+	btnFocusStyle := tcell.StyleDefault.Background(clr.SelectBg).Foreground(clr.SelectFg).Bold(true)
 
 	for y := 0; y < boxH; y++ {
 		for x := 0; x < boxW; x++ {
