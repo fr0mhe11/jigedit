@@ -195,35 +195,13 @@ func (ti *fpTextInput) clickAt(mx, startX, boxW int) {
 	if boxW <= 0 {
 		return
 	}
-	ti.clampCursor()
-	leftArrow := 0
-	if ti.hOffset > 0 {
-		leftArrow = 1
-	}
-	relX := mx - startX - leftArrow
-	if relX <= 0 {
-		w := 0
-		for i, r := range ti.runes {
-			if w >= ti.hOffset {
-				ti.cx = i
-				return
-			}
-			w += runewidth.RuneWidth(r)
-		}
-		ti.cx = 0
+	idx, arrow := singleLineIndexAt(ti.runes, ti.hOffset, boxW, mx-startX)
+	if arrow != 0 {
+		// 💡 < > 화살표 칸 클릭은 반 폭씩 스크롤 (singleLineArrowScroll 참고)
+		ti.cx, ti.hOffset = singleLineArrowScroll(ti.runes, ti.cx, ti.hOffset, boxW, arrow)
 		return
 	}
-	targetW := ti.hOffset + relX
-	w := 0
-	for i, r := range ti.runes {
-		rw := runewidth.RuneWidth(r)
-		if w+rw > targetW {
-			ti.cx = i
-			return
-		}
-		w += rw
-	}
-	ti.cx = len(ti.runes)
+	ti.cx = idx
 }
 
 func (ti *fpTextInput) draw(setCell func(int, int, rune, []rune, tcell.Style), x, y, maxW int, style, arrowStyle tcell.Style, focused bool) int {
@@ -235,14 +213,13 @@ func (ti *fpTextInput) draw(setCell func(int, int, rune, []rune, tcell.Style), x
 		setCell(x+i, y, ' ', nil, style)
 	}
 
-	totalW := runewidth.StringWidth(string(ti.runes))
-	cW := runewidth.StringWidth(string(ti.runes[:ti.cx]))
-
 	if !focused {
 		ti.hOffset = 0
-		if totalW > maxW {
+		// 💡 포커스가 없을 때도 포커스 상태와 같은 " >" 화살표 칸을 쓴다 (클릭 계산이 같도록).
+		if _, totalW := runesWidths(ti.runes, 0); totalW > maxW {
+			_, right := singleLineArrows(totalW, 0, maxW)
 			curX := x
-			limit := x + maxW - 1
+			limit := x + maxW - right
 			for _, r := range ti.runes {
 				rw := runewidth.RuneWidth(r)
 				if curX+rw > limit {
@@ -269,49 +246,18 @@ func (ti *fpTextInput) draw(setCell func(int, int, rune, []rune, tcell.Style), x
 	if maxW <= 2 {
 		return x
 	}
-	for iter := 0; iter < 4; iter++ {
-		leftArrow := 0
-		if ti.hOffset > 0 {
-			leftArrow = 1
-		}
-		rightArrow := 0
-		if totalW-ti.hOffset > maxW-leftArrow {
-			rightArrow = 1
-		}
-		avail := maxW - 1 - leftArrow - rightArrow
-		if avail < 1 {
-			avail = 1
-		}
-		if cW < ti.hOffset {
-			ti.hOffset = cW
-			continue
-		}
-		if cW-ti.hOffset > avail {
-			ti.hOffset = cW - avail
-			if ti.hOffset < 0 {
-				ti.hOffset = 0
-			}
-			continue
-		}
-		break
-	}
+	var cW, totalW int
+	ti.hOffset, cW, totalW = singleLineScroll(ti.runes, ti.cx, ti.hOffset, maxW)
+	leftArrow, right := singleLineArrows(totalW, ti.hOffset, maxW)
 
-	leftArrow := 0
-	if ti.hOffset > 0 {
-		leftArrow = 1
+	// 💡 화살표 칸은 "< " / " >" (좁으면 화살표만). 빈칸은 위에서 미리 채웠다.
+	if leftArrow > 0 {
+		setCell(x, y, '<', nil, arrowStyle)
 	}
-	rightArrow := totalW-ti.hOffset > maxW-leftArrow
+	curX := x + leftArrow
+	limitX := x + maxW - right
 
-	curX := x
-	if leftArrow == 1 {
-		setCell(curX, y, '<', nil, arrowStyle)
-		curX++
-	}
-	limitX := x + maxW
-	if rightArrow {
-		limitX = x + maxW - 1
-	}
-
+	// hOffset 은 항상 글자 경계라서 (singleLineScroll) 왼쪽 끝에 걸친 글자가 없다.
 	strW := 0
 	for _, r := range ti.runes {
 		rw := runewidth.RuneWidth(r)
@@ -324,7 +270,7 @@ func (ti *fpTextInput) draw(setCell func(int, int, rune, []rune, tcell.Style), x
 		}
 		strW += rw
 	}
-	if rightArrow {
+	if right > 0 {
 		setCell(x+maxW-1, y, '>', nil, arrowStyle)
 	}
 

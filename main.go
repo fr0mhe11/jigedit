@@ -488,6 +488,8 @@ type Buffer struct {
 	inputSelEnd    int
 	isInputSelect  bool
 	inputHOffset   int
+	inputBoxX      int // 💡 그리기 단계가 저장하는 프롬프트 입력창 위치/폭 (마우스 클릭 계산용)
+	inputBoxW      int
 
 	searchRegex bool
 	searchCase  bool
@@ -621,6 +623,7 @@ type Editor struct {
 	bindingOf  map[string]KeyChord
 
 	needsFullRefresh bool
+	needsSync        bool // 💡 리사이즈 후 다음 draw 끝에서 Show 대신 Sync(터미널 전체 다시 그리기) 1회
 	mouseX           int
 	mouseY           int
 	menuScrollOffset int
@@ -4348,61 +4351,39 @@ func (e *Editor) draw(s tcell.Screen) {
 				selStart, selEnd = selEnd, selStart
 			}
 
-			totalW := runewidth.StringWidth(string(*targetStr))
-			cW := runewidth.StringWidth(string((*targetStr)[:b.inputCX]))
 			maxW := inputBoxEnd - inputStartX
+			b.inputBoxX, b.inputBoxW = inputStartX, maxW
 
-			for {
-				leftArrow := 0
-				if b.inputHOffset > 0 {
-					leftArrow = 1
-				}
-				rightArrow := 0
-				if totalW-b.inputHOffset > maxW-leftArrow {
-					rightArrow = 1
-				}
-				maxCursorW := maxW - 1 - leftArrow - rightArrow
+			// 💡 스크롤 계산은 피커 입력창과 같은 헬퍼를 쓴다 (반복 상한이 있어 멈추지 않음).
+			var cW, totalW int
+			b.inputHOffset, cW, totalW = singleLineScroll(*targetStr, b.inputCX, b.inputHOffset, maxW)
+			left, right := singleLineArrows(totalW, b.inputHOffset, maxW)
+			arrowStyle := on(clr.FocusBg, clr.FocusAccent).Bold(true)
 
-				if cW < b.inputHOffset {
-					b.inputHOffset = cW
-					continue
-				} else if cW-b.inputHOffset > maxCursorW {
-					b.inputHOffset = cW - maxCursorW
-					if b.inputHOffset < 0 {
-						b.inputHOffset = 0
-					}
-					continue
-				}
-				break
-			}
-
-			leftArrowVal := 0
-			if b.inputHOffset > 0 {
-				leftArrowVal = 1
-			}
-			rightArrow := totalW-b.inputHOffset > maxW-leftArrowVal
-
-			if leftArrowVal == 1 {
-				setCell(currentX, h-1, '<', nil, on(clr.FocusBg, clr.FocusAccent).Bold(true))
+			// 💡 화살표 칸은 "< " / " >" (좁으면 화살표만). 빈칸도 매 프레임 직접 써야 한다:
+			//    지난 프레임의 전각 글자가 남아 있으면 tcell 이 그 다음 칸(>)을 건너뛰어 그려
+			//    한글이 > 를 가린다.
+			if left > 0 {
+				setCell(currentX, h-1, '<', nil, arrowStyle)
 				currentX++
+				for ; currentX < inputStartX+left; currentX++ {
+					setCell(currentX, h-1, ' ', nil, statusStyle)
+				}
 			}
 
-			limitX := inputBoxEnd
-			if rightArrow {
-				limitX = inputBoxEnd - 1
-			}
+			limitX := inputBoxEnd - right
 
+			// hOffset 은 항상 글자 경계라서 (singleLineScroll) 왼쪽 끝에 걸친 글자가 없다.
 			strW := 0
 			for i, r := range *targetStr {
 				rw := runewidth.RuneWidth(r)
-				style := statusStyle
-				if b.isInputSelect && i >= selStart && i < selEnd {
-					style = selectedStyle
-				}
-
-				if strW >= b.inputHOffset && currentX < limitX {
+				if strW >= b.inputHOffset {
 					if currentX+rw > limitX {
 						break
+					}
+					style := statusStyle
+					if b.isInputSelect && i >= selStart && i < selEnd {
+						style = selectedStyle
 					}
 					setCell(currentX, h-1, r, nil, style)
 					currentX += rw
@@ -4410,20 +4391,21 @@ func (e *Editor) draw(s tcell.Screen) {
 				strW += rw
 			}
 
-			if rightArrow {
-				setCell(inputBoxEnd-1, h-1, '>', nil, on(clr.FocusBg, clr.FocusAccent).Bold(true))
+			if right > 0 {
+				for ; currentX < inputBoxEnd-1; currentX++ {
+					setCell(currentX, h-1, ' ', nil, statusStyle)
+				}
+				setCell(inputBoxEnd-1, h-1, '>', nil, arrowStyle)
 				currentX = inputBoxEnd
 			}
 
-			cursorVX = inputStartX + (cW - b.inputHOffset)
-			if leftArrowVal == 1 {
-				cursorVX++
-			}
+			cursorVX = inputStartX + left + (cW - b.inputHOffset)
 			if cursorVX >= inputBoxEnd {
 				cursorVX = inputBoxEnd - 1
 			}
 		} else {
 			cursorVX = -1
+			b.inputBoxW = 0
 		}
 
 		for _, r := range suffix {
@@ -4783,7 +4765,13 @@ func (e *Editor) draw(s tcell.Screen) {
 	} else {
 		s.HideCursor()
 	}
-	s.Show()
+	if e.needsSync {
+		// Sync 는 화면을 지우고 모든 칸을 다시 보낸다: 리사이즈 중 터미널이 남긴 잔상도 지운다.
+		e.needsSync = false
+		s.Sync()
+	} else {
+		s.Show()
+	}
 }
 
 var globalScreenHandle *tcell.Screen
@@ -4952,6 +4940,266 @@ func (e *Editor) toggleConfigBuffer() {
 	configBuf.updateSavedFileInfo()
 	e.buffers = append(e.buffers, configBuf)
 	e.activeBuffer = len(e.buffers) - 1
+}
+
+// runesWidths 는 string 변환(할당) 없이 한 번 훑어 커서 앞 폭(cW)과 전체 폭(totalW)을 구한다.
+func runesWidths(runes []rune, cx int) (cW, totalW int) {
+	for i, r := range runes {
+		if i == cx {
+			cW = totalW
+		}
+		totalW += runewidth.RuneWidth(r)
+	}
+	if cx >= len(runes) {
+		cW = totalW
+	}
+	return cW, totalW
+}
+
+// singleLineZone 은 한 줄 입력창의 < > 화살표 한쪽이 차지하는 칸 수다.
+// 💡 화살표 옆에 빈칸 1칸을 둬서 한글 같은 전각 글자가 화살표에 바로 붙지 않게 한다.
+// 너무 좁은 입력창은 글자 칸이 모자라므로 화살표만 1칸.
+func singleLineZone(boxW int) int {
+	if boxW >= 8 {
+		return 2
+	}
+	return 1
+}
+
+// singleLineArrows 는 한 줄 입력창의 < > 화살표 칸 수(0 이면 화살표 없음)다.
+// 그리기·클릭·스크롤 계산이 모두 이 식을 써야 화면과 마우스 좌표가 어긋나지 않는다.
+func singleLineArrows(totalW, hOffset, boxW int) (left, right int) {
+	z := singleLineZone(boxW)
+	if hOffset > 0 {
+		left = z
+	}
+	if totalW-hOffset > boxW-left {
+		right = z
+	}
+	return left, right
+}
+
+// runeSnap 은 col 칸을 글자 경계에 맞춘다. up 이면 col 이상인 첫 경계, 아니면 col 이하인
+// 마지막 경계. 전각 글자 가운데에서 스크롤이 멈추면 글자 반쪽이 빈칸으로 보이고
+// 한 번에 움직이는 양이 들쭉날쭉해진다.
+func runeSnap(runes []rune, col int, up bool) int {
+	if col <= 0 {
+		return 0
+	}
+	w := 0
+	for _, r := range runes {
+		nw := w + runewidth.RuneWidth(r)
+		if nw > col { // w <= col < nw
+			if w == col || !up {
+				return w
+			}
+			return nw
+		}
+		w = nw
+	}
+	if up && col > w {
+		return col
+	}
+	return w
+}
+
+// runeIndexAtCol 은 시작 칸이 col 이상인 첫 글자의 인덱스다 (없으면 len).
+func runeIndexAtCol(runes []rune, col int) int {
+	w := 0
+	for i, r := range runes {
+		if w >= col {
+			return i
+		}
+		w += runewidth.RuneWidth(r)
+	}
+	return len(runes)
+}
+
+// singleLineMaxOff 는 끝까지 스크롤했을 때의 hOffset 이다: 왼쪽 화살표 칸 + 글자 + 커서 1칸.
+// 글자 경계로 올려야 끝에서도 커서가 화면 안에 들어온다. (1칸짜리 입력창은 totalW 에서 멈춤)
+func singleLineMaxOff(runes []rune, totalW, boxW int) int {
+	return min(runeSnap(runes, totalW+singleLineZone(boxW)+1-boxW, true), totalW)
+}
+
+// singleLineAvail 은 hOffset 에서 커서가 hOffset 기준으로 갈 수 있는 가장 먼 칸이다.
+func singleLineAvail(totalW, hOffset, boxW int) int {
+	left, right := singleLineArrows(totalW, hOffset, boxW)
+	if avail := boxW - 1 - left - right; avail > 1 {
+		return avail
+	}
+	return 1
+}
+
+// singleLineScroll 은 hOffset 으로 가로 스크롤되는 한 줄 입력창(파일 피커 입력창,
+// 하단 찾기/바꾸기/이동 프롬프트)에서 커서(cx)가 보이도록 새 hOffset 을 정한다.
+// 그리기 코드가 다시 훑지 않도록 cW/totalW 도 함께 돌려준다. hOffset 은 항상 글자 경계다.
+// 💡 반복은 최대 4회로 제한한다. 예전 무한 루프는 입력창이 1칸일 때 두 분기가 서로를
+// 되돌려 draw 가 멈췄다 (찾기 모드 폭 80, 이동 모드 폭 51).
+func singleLineScroll(runes []rune, cx, hOffset, boxW int) (newOff, cW, totalW int) {
+	if cx < 0 {
+		cx = 0
+	}
+	cW, totalW = runesWidths(runes, cx)
+	// 글자 + 커서 칸이 다 들어가면 스크롤할 필요가 없다 (창을 넓힌 뒤 < 뒤에 숨는 문제).
+	if totalW+1 <= boxW || boxW <= 0 {
+		return 0, cW, totalW
+	}
+	// 남는 공간 회수: maxOff 에서는 어떤 커서 위치든 화면 안에 들어온다.
+	maxOff := singleLineMaxOff(runes, totalW, boxW)
+	if hOffset > maxOff {
+		hOffset = maxOff
+	}
+	// 글자를 지우거나 넣어 경계가 바뀌었을 수 있다.
+	hOffset = runeSnap(runes, hOffset, false)
+	for iter := 0; iter < 4; iter++ {
+		if cW < hOffset {
+			hOffset = cW
+			continue
+		}
+		if avail := singleLineAvail(totalW, hOffset, boxW); cW-hOffset > avail {
+			hOffset = runeSnap(runes, cW-avail, true)
+			if hOffset > maxOff {
+				hOffset = maxOff
+			}
+			continue
+		}
+		break
+	}
+	return hOffset, cW, totalW
+}
+
+// singleLineArrowScroll 은 < (dir<0) / > (dir>0) 화살표를 눌렀을 때의 새 커서와 hOffset 이다.
+// 💡 글자가 화면에서 매번 같은 양(입력창 폭의 절반, 글자 경계로 올림)만큼 움직인다.
+//   - 맨 앞에서 > 를 누르면 왼쪽 화살표 칸이 새로 생겨 글자를 가리므로 그만큼 더 가고,
+//     맨 앞으로 돌아갈 때는 화살표 칸이 사라지므로 그만큼 덜 간다.
+//   - 커서는 화면 안에 남아 있으면 그대로 두고, 밀려나면 가장 가까운 보이는 글자로 끌어온다.
+//     그래야 그리기 단계(singleLineScroll)가 hOffset 을 다시 바꾸지 않는다.
+//     (예전에는 커서를 옮겨 화면이 따라오게 해서 방향·위치마다 이동량이 1~3칸씩 달랐다)
+func singleLineArrowScroll(runes []rune, cx, hOffset, boxW, dir int) (newCX, newOff int) {
+	if cx < 0 {
+		cx = 0
+	}
+	if cx > len(runes) {
+		cx = len(runes)
+	}
+	cW, totalW := runesWidths(runes, cx)
+	if totalW+1 <= boxW || boxW <= 0 {
+		return cx, 0
+	}
+	z := singleLineZone(boxW)
+	step := boxW / 2
+	if step < 1 {
+		step = 1
+	}
+	off := 0
+	if dir < 0 {
+		off = runeSnap(runes, hOffset-step, false)
+		if off <= z {
+			off = 0
+		}
+	} else {
+		target := hOffset + step
+		if hOffset == 0 {
+			target += z
+		}
+		off = runeSnap(runes, target, true)
+		if maxOff := singleLineMaxOff(runes, totalW, boxW); off > maxOff {
+			off = maxOff
+		}
+	}
+	if avail := singleLineAvail(totalW, off, boxW); cW < off {
+		cx = runeIndexAtCol(runes, off)
+	} else if cW-off > avail {
+		cx = runeIndexAtCol(runes, off+avail+1) - 1
+	}
+	return cx, off
+}
+
+// singleLineIndexAt 은 한 줄 입력창에서 입력창 시작 기준 relX 칸을 클릭했을 때 커서가
+// 갈 rune 인덱스와, 그 칸이 화살표(< 는 -1, > 는 1, 아니면 0)였는지를 돌려준다.
+// 💡 화살표 칸을 새로 누르면 호출부가 singleLineArrowScroll 로 스크롤한다. 이때 연타가
+// 더블/트리플 클릭으로 세지면 안 된다. 여기서 돌려주는 인덱스는 선택 드래그가 화살표
+// 칸에 들어왔을 때 쓰며, 화면 바로 밖 글자라서 그리기 단계가 한 글자씩 따라 스크롤한다.
+func singleLineIndexAt(runes []rune, hOffset, boxW, relX int) (idx, arrow int) {
+	if relX < 0 || boxW <= 0 {
+		return 0, 0
+	}
+	if relX >= boxW {
+		return len(runes), 0
+	}
+	_, totalW := runesWidths(runes, len(runes))
+	left, right := singleLineArrows(totalW, hOffset, boxW)
+	if left > 0 && relX < left {
+		if idx = runeIndexAtCol(runes, hOffset) - 1; idx < 0 {
+			idx = 0
+		}
+		return idx, -1
+	}
+	if right > 0 && relX >= boxW-right {
+		return runeIndexAtCol(runes, hOffset+boxW-left-right), 1
+	}
+
+	col := hOffset + relX - left
+	w := 0
+	for i, r := range runes {
+		rw := runewidth.RuneWidth(r)
+		if w+rw > col {
+			return i, 0
+		}
+		w += rw
+	}
+	return len(runes), 0
+}
+
+// snapLineCol 은 runeSnap 의 에디터 줄(바이트) 버전이다. 탭 폭은 그리기와 같은 fastRuneWidth.
+func snapLineCol(line []byte, col, tabSize int, up bool) int {
+	if col <= 0 {
+		return 0
+	}
+	w := 0
+	for i := 0; i < len(line); {
+		r, size := utf8.DecodeRune(line[i:])
+		nw := w + fastRuneWidth(r, tabSize)
+		if nw > col {
+			if w == col || !up {
+				return w
+			}
+			return nw
+		}
+		w = nw
+		i += size
+	}
+	if up && col > w {
+		return col
+	}
+	return w
+}
+
+// scrollIndicator 는 가로 스크롤 줄(래핑 꺼짐)의 < (dir<0) / > (dir>0) 표시를 눌렀을 때
+// hOffset 을 5칸씩 옮긴다. 누른 줄의 글자 경계에 맞춰서, 한글 줄이 2칸·3칸 글자씩
+// 번갈아 움직이거나 왼쪽 끝에 글자 반쪽이 빈칸으로 남지 않게 한다.
+func (b *Buffer) scrollIndicator(lineIdx, sub, textMaxWidth, dir int, cfg Config) {
+	if lineIdx < 0 || lineIdx >= len(b.lines) {
+		return
+	}
+	b.ensureVCache(lineIdx, cfg)
+	if sub < 0 || sub >= len(b.vCache[lineIdx]) {
+		return
+	}
+	vl := b.vCache[lineIdx][sub]
+	seg := b.lines[lineIdx][vl.startCX:vl.endCX]
+	if dir < 0 {
+		b.hOffset = snapLineCol(seg, b.hOffset-5, cfg.TabSize, false)
+		return
+	}
+	next := snapLineCol(seg, b.hOffset+5, cfg.TabSize, true)
+	// 끝: 마지막 글자 뒤 커서 1칸까지 보이는 위치
+	if maxH := vl.width - textMaxWidth + 1; next > maxH {
+		next = snapLineCol(seg, maxH, cfg.TabSize, true)
+	}
+	if next > b.hOffset {
+		b.hOffset = next
+	}
 }
 
 // --- [ 5. 검색 및 치환 로직 ] ---
@@ -6116,6 +6364,9 @@ func main() {
 	var lastClickX, lastClickY int
 	var clickCount int
 	var lastMouseButtons tcell.ButtonMask
+	// 💡 스크롤 화살표(< >) 연타 상태. arrowClick: 같은 자리 연타의 직전 클릭이 화살표였음.
+	//    arrowPress: 지금 누른 버튼이 화살표에서 시작됨 (뗄 때까지 선택 드래그를 하지 않음).
+	var arrowClick, arrowPress bool
 
 	for {
 		currentScreen := *globalScreenHandle
@@ -6146,7 +6397,9 @@ func main() {
 		ev := currentScreen.PollEvent()
 		switch ev := ev.(type) {
 		case *tcell.EventResize:
-			currentScreen.Sync()
+			// 💡 여기서 Sync 하면 이전 레이아웃을 화면 전체에 한 번 더 쓰게 된다. 연속 리사이즈는
+			//    draw 가 대기 이벤트가 없을 때만 돌므로, 크기가 멈춘 뒤 새 레이아웃으로 1회만 Sync 한다.
+			editor.needsSync = true
 			needsLayout = true
 			snapToCursor = true
 			editor.needsFullRefresh = true
@@ -6258,13 +6511,23 @@ func main() {
 				isDrag = (buttons&tcell.Button1 != 0) && !isNewPress
 			}
 
+			// repeatAfterArrow: 화살표를 연타하다 끝에 닿아 화살표가 사라진 칸을 계속 누르는 중.
+			// 이 클릭을 더블/트리플 클릭으로 세면 단어·줄 전체가 선택되고 커서가 끝으로 튄다.
+			repeatAfterArrow := false
 			if isNewPress {
 				now := time.Now()
-				if now.Sub(lastClickTime) < 400*time.Millisecond && mx == lastClickX && my == lastClickY {
+				sameSpot := now.Sub(lastClickTime) < 400*time.Millisecond && mx == lastClickX && my == lastClickY
+				switch {
+				case sameSpot && arrowClick:
+					repeatAfterArrow = true
+					clickCount = 0
+				case sameSpot:
 					clickCount++
-				} else {
+				default:
 					clickCount = 1
+					arrowClick = false
 				}
+				arrowPress = false
 				lastClickTime = now
 				lastClickX, lastClickY = mx, my
 			}
@@ -6600,82 +6863,33 @@ func main() {
 						continue
 					}
 				}
-				var prefix string
 				var targetStr *[]rune
 				if b.gotoMode {
-					prefix = " [Go To] Line,Col: "
 					targetStr = &b.gotoInput
 				} else if b.isReplace {
 					if b.replaceStep == 1 {
-						prefix = " [Replace] Find: "
 						targetStr = &b.searchQuery
 					} else if b.replaceStep == 2 {
-						prefix = " [Replace] Find: " + string(b.searchQuery) + "  ➔ Replace: "
 						targetStr = &b.replaceQuery
 					}
 				} else {
-					prefix = " [Find] Search: "
 					targetStr = &b.searchQuery
 				}
 
-				if targetStr != nil {
-					prefixW := runewidth.StringWidth(prefix)
-					cbLen := 0
-					if !b.gotoMode {
-						cbLen = runewidth.StringWidth(" [ ] Regex  [ ] Case  [ ] Word ")
-					}
-					cbStartX := b.closeBtnStartX - cbLen
-
-					suffix := ""
-					if b.gotoMode {
-						suffix = "  (Enter: 이동, Esc: 취소)"
-					} else if !b.isReplace {
-						matchCountStr := "0/0"
-						if len(b.matches) > 0 {
-							totStr := fmt.Sprintf("%d", len(b.matches))
-							if b.searchCapped {
-								totStr += "+"
-							}
-							matchCountStr = fmt.Sprintf("%d/%s", b.matchIdx+1, totStr)
-						}
-						suffix = "  [" + matchCountStr + "] (Enter/Down:다음, Up:이전)"
-					}
-					suffixW := runewidth.StringWidth(suffix)
-					inputBoxEnd := cbStartX - suffixW
-					if inputBoxEnd <= prefixW {
-						inputBoxEnd = prefixW + 5
-					}
-
-					idx := 0
-					if mx >= prefixW {
-						leftArrow := 0
-						if b.inputHOffset > 0 {
-							leftArrow = 1
-						}
-
-						strW := 0
-						visX := prefixW + leftArrow
-						for i, r := range *targetStr {
-							rw := runewidth.RuneWidth(r)
-							if strW >= b.inputHOffset {
-								if visX >= inputBoxEnd-1 {
-									break
-								}
-								if mx < visX {
-									idx = i
-									break
-								}
-								if mx >= visX && mx < visX+rw {
-									idx = i
-									break
-								}
-								visX += rw
-							}
-							strW += rw
-							idx = i + 1
-						}
-					}
-					if isNewPress && my == h-1 {
+				// 💡 입력창 위치/폭은 그리기 단계가 저장한 값만 쓴다 (레이아웃을 여기서 다시
+				//    계산하면 언어·체크박스 문구가 바뀔 때 클릭 위치가 어긋난다).
+				if targetStr != nil && b.inputBoxW > 0 {
+					idx, arrow := singleLineIndexAt(*targetStr, b.inputHOffset, b.inputBoxW, mx-b.inputBoxX)
+					if isNewPress && my == h-1 && arrow != 0 {
+						// 💡 < > 는 스크롤 버튼: 연타해도 더블/트리플 클릭(단어·전체 선택)으로 세지 않고,
+						//    누른 채 드래그해도 선택을 시작하지 않는다.
+						b.inputCX, b.inputHOffset = singleLineArrowScroll(*targetStr, b.inputCX, b.inputHOffset, b.inputBoxW, arrow)
+						b.isInputSelect = false
+						clickCount, arrowClick, arrowPress = 0, true, true
+					} else if isNewPress && my == h-1 && repeatAfterArrow {
+						// 화살표 연타 중 화살표가 사라진 칸: 클릭을 무시한다.
+						arrowPress = true
+					} else if isNewPress && my == h-1 {
 						if clickCount == 1 {
 							b.inputCX = idx
 							b.isInputSelect = true
@@ -6955,24 +7169,22 @@ func main() {
 							if lineNumWidth <= 0 {
 								leftIndX = 0
 							}
+							// 💡 화살표에서 시작한 누름(arrowPress)은 드래그로 다시 스크롤하지 않는다:
+							//    누르는 동안 마우스가 한 칸만 흔들려도 5칸이 더 가서 이동량이 달라졌다.
+							//    글자에서 시작한 선택 드래그가 화살표 칸에 들어오면 지금처럼 스크롤한다.
+							scrollNow := isNewPress || (isDrag && !arrowPress)
 							if b.hOffset > 0 && vlWidth > 0 && mx <= leftIndX+1 {
 								isIndicatorEvent = true
-								if isNewPress || isDrag {
-									b.hOffset -= 5
-									if b.hOffset < 0 {
-										b.hOffset = 0
-									}
+								if scrollNow {
+									b.scrollIndicator(currL, currSub, textMaxWidth, -1, editor.cfg)
 								}
 							}
 
 							if !isIndicatorEvent {
 								if vlWidth > b.hOffset+textMaxWidth && mx >= w-2 {
 									isIndicatorEvent = true
-									if isNewPress || isDrag {
-										b.hOffset += 5
-										if b.hOffset+textMaxWidth > vlWidth {
-											b.hOffset = vlWidth - textMaxWidth + 1
-										}
+									if scrollNow {
+										b.scrollIndicator(currL, currSub, textMaxWidth, 1, editor.cfg)
 									}
 								}
 							}
@@ -6981,8 +7193,22 @@ func main() {
 				}
 
 				if isIndicatorEvent {
+					// 💡 < > 연타가 다중 클릭으로 쌓이면, hOffset 이 0 이 되어 화살표가 사라진 뒤
+					//    같은 자리의 다음 클릭이 더블/트리플 클릭(단어·줄 전체 선택)이 된다.
+					if isNewPress {
+						clickCount, arrowClick, arrowPress = 0, true, true
+					}
 					needsLayout = true
 					snapToCursor = false
+					continue
+				}
+				// 화살표 연타 중 화살표가 사라진 칸을 누르면 무시하고, 화살표에서 시작한 드래그는
+				// (이전 선택의 앵커로) 선택을 넓히지 않는다.
+				if repeatAfterArrow {
+					arrowPress = true
+					continue
+				}
+				if arrowPress && !isNewPress {
 					continue
 				}
 
