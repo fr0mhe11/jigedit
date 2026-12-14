@@ -89,12 +89,23 @@ func LoadConfig() Config {
 	if err != nil {
 		return DefaultConfig()
 	}
-	cfg := DefaultConfig()
-	if err := json.Unmarshal(data, &cfg); err != nil {
+	cfg, err := parseConfig(data)
+	if err != nil {
 		return DefaultConfig()
 	}
 	// 💡 0 이하일 때 20000으로 강제하는 로직 삭제 (0을 제한 없음으로 인정)
 	return cfg
+}
+
+// parseConfig 는 config.json 내용을 기본값 위에 덮어써서 읽는다.
+// 💡 JSON 에 없는 항목은 기본값으로 남는다. 빈 Config 에 읽으면 빠진 항목이
+// 0/false/"" 가 되어 줄 번호가 꺼지거나 언어가 비어 버린다.
+func parseConfig(data []byte) (Config, error) {
+	cfg := DefaultConfig()
+	if err := json.Unmarshal(data, &cfg); err != nil {
+		return Config{}, err
+	}
+	return cfg, nil
 }
 
 // 💡 config.json 을 통째로 다시 쓴다. 단축키 메뉴처럼 에디터가 스스로 설정을
@@ -1194,6 +1205,24 @@ func (e *Editor) showKeybindAlert(msg string) {
 	e.needsFullRefresh = true
 }
 
+// resetConfigToDefaults 는 "설정 초기화" 를 수행한다.
+// 💡 단축키는 건드리지 않는다 — 그건 "모든 단축키 기본값으로 되돌리기" 전용 액션의 몫이다.
+// 합쳐 놓으면 화면 설정 하나 초기화하려다 애써 바꾼 단축키까지 통째로 날아간다.
+func (e *Editor) resetConfigToDefaults() {
+	defaultCfg := DefaultConfig()
+	defaultCfg.Keybindings = e.cfg.Keybindings
+	_ = SaveConfig(defaultCfg)
+	e.applyConfig(defaultCfg)
+	// 💡 reloadFromDisk 는 디스크가 마지막 저장 때와 같으면 건너뛰므로, 저장하지 않은
+	// 수정이 "수정 안 됨" 표시로 남아 버린다. 초기화는 탭 내용을 무조건 디스크로 맞춘다.
+	for _, buf := range e.buffers {
+		if buf.isConfig {
+			buf.forceReloadFromDisk()
+		}
+	}
+	e.needsFullRefresh = true
+}
+
 // 💡 우리가 config.json 을 직접 덮어썼을 때, 열려 있는 설정 탭을 즉시 맞춰 준다.
 // 수정 중인 탭은 건드리지 않고 파일 감시기의 external_change 프롬프트에 맡긴다.
 func (e *Editor) syncConfigBuffers() {
@@ -1524,6 +1553,20 @@ func (b *Buffer) reloadFromDisk() bool {
 
 	b.reloadFromLines(lines, encoding, totalChars, hash, endsWithNewline)
 	debug.FreeOSMemory() // 💡 로딩 직후 OS에 즉각 메모리 반환
+	return true
+}
+
+// forceReloadFromDisk 는 수정 여부나 해시와 상관없이 디스크 내용으로 버퍼를 덮어쓴다.
+// 리로드는 하나의 트랜잭션으로 기록되므로 Ctrl+Z 로 되돌릴 수 있다.
+func (b *Buffer) forceReloadFromDisk() bool {
+	if b.filePath == "" {
+		return false
+	}
+	lines, encoding, totalChars, hash, endsWithNewline, err := loadFileLines(b.filePath, b.encoding)
+	if err != nil {
+		return false
+	}
+	b.reloadFromLines(lines, encoding, totalChars, hash, endsWithNewline)
 	return true
 }
 
@@ -4819,9 +4862,7 @@ func (e *Editor) saveActiveFile(s tcell.Screen) {
 	b.markSaved()
 
 	if b.isConfig {
-		content := b.getContent()
-		var newCfg Config
-		if err := json.Unmarshal([]byte(content), &newCfg); err == nil {
+		if newCfg, err := parseConfig([]byte(b.getContent())); err == nil {
 			e.applyConfig(newCfg)
 		}
 	}
@@ -4859,9 +4900,7 @@ func (e *Editor) saveAsFile(s tcell.Screen) {
 		e.fileWatcher.Add(filePath)
 
 		if b.isConfig {
-			content := b.getContent()
-			var newCfg Config
-			if err := json.Unmarshal([]byte(content), &newCfg); err == nil {
+			if newCfg, err := parseConfig([]byte(b.getContent())); err == nil {
 				e.applyConfig(newCfg)
 			}
 		}
@@ -6182,8 +6221,7 @@ func main() {
 							} else {
 								buf.reloadFromLines(lines, encoding, incomingChars, incomingHash, incomingEndsWithNL)
 								if buf.isConfig {
-									var newCfg Config
-									if err := json.Unmarshal([]byte(buf.getContent()), &newCfg); err == nil {
+									if newCfg, err := parseConfig([]byte(buf.getContent())); err == nil {
 										editor.applyConfig(newCfg)
 									}
 								}
@@ -7132,20 +7170,7 @@ func main() {
 						editor.needsFullRefresh = true
 						needsLayout = true
 					} else if editor.promptType == "reset_config" {
-						// 💡 단축키는 건드리지 않는다 — 그건 "모든 단축키 기본값으로
-						// 되돌리기" 전용 액션의 몫이다. 합쳐 놓으면 화면 설정 하나
-						// 초기화하려다 애써 바꾼 단축키까지 통째로 날아간다.
-						defaultCfg := DefaultConfig()
-						defaultCfg.Keybindings = editor.cfg.Keybindings
-						_ = SaveConfig(defaultCfg)
-						editor.applyConfig(defaultCfg)
-						for _, buf := range editor.buffers {
-							if buf.isConfig {
-								buf.isModified = false
-								buf.reloadFromDisk()
-							}
-						}
-						editor.needsFullRefresh = true
+						editor.resetConfigToDefaults()
 						needsLayout = true
 					} else if editor.promptType == "reset_keybinds" {
 						// 💡 단축키만 전부 기본값으로. 나머지 설정은 건드리지 않는다.
@@ -7175,11 +7200,10 @@ func main() {
 							continue
 						}
 						bufToReload := editor.buffers[target]
-						bufToReload.isModified = false
-						if bufToReload.reloadFromDisk() {
+						// 💡 사용자가 디스크 버전을 골랐으므로 해시 비교 없이 무조건 덮어쓴다.
+						if bufToReload.forceReloadFromDisk() {
 							if bufToReload.isConfig {
-								var newCfg Config
-								if err := json.Unmarshal([]byte(bufToReload.getContent()), &newCfg); err == nil {
+								if newCfg, err := parseConfig([]byte(bufToReload.getContent())); err == nil {
 									editor.applyConfig(newCfg)
 								}
 							}
